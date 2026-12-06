@@ -1,0 +1,16 @@
+{
+  "name": "@quality/platform",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "worker",
+    "api",
+    "indexer",
+    "web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  }
+}

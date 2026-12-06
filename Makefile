@@ -1,10 +1,11 @@
-.PHONY: build test clean run help fmt vet check coverage \
+.PHONY: build quality test clean run help fmt vet check coverage \
 	build-all dist sha256sum version-info \
 	build-linux-amd64 build-linux-arm64 build-darwin-amd64 build-darwin-arm64 \
 	build-windows-amd64 build-windows-arm64 \
 	license-check license-add english-check
 
-BINARY_NAME := opencodereview
+BINARY_NAME         := opencodereview
+QUALITY_BINARY_NAME := quality
 GO          := go
 DIST_DIR    := ./dist
 EXE         := $(if $(filter Windows_NT,$(OS)),.exe,)
@@ -32,6 +33,9 @@ endef
 # ── Development targets ──────────────────────────────────────────────────────
 build:
 	$(GO) build -ldflags "$(LD_FLAGS)" -o $(DIST_DIR)/$(BINARY_NAME)$(EXE) ./cmd/opencodereview
+
+quality:
+	$(GO) build -ldflags "$(LD_FLAGS)" -o $(DIST_DIR)/$(QUALITY_BINARY_NAME)$(EXE) ./cmd/opencodereview
 
 # No node_modules filter is needed for the docs site: pages/go.mod puts it in a
 # module of its own, so `go list ./...` skips that subtree entirely -- see that

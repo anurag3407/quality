@@ -43,6 +43,20 @@ func stripEmptyConfirmedBlock(content string) string {
 	return confirmedBlockPattern.ReplaceAllString(content, "")
 }
 
+var (
+	blastRadiusBlockPattern      = regexp.MustCompile(`(?m)^### [^\n]*Blast Radius[^\n]*\n\{\{blast_radius\}\}\n\n?`)
+	sastFindingsBlockPattern     = regexp.MustCompile(`(?m)^### [^\n]*Static Analysis[^\n]*\n\{\{sast_findings\}\}\n\n?`)
+	teamMemoriesBlockPattern     = regexp.MustCompile(`(?m)^### [^\n]*Team Memories[^\n]*\n\{\{team_memories\}\}\n\n?`)
+	negativeMemoriesBlockPattern = regexp.MustCompile(`(?m)^### [^\n]*Team Decisions[^\n]*\n\{\{negative_memories\}\}\n\n?`)
+)
+
+func applyOptionalContextPlaceholder(content string, pattern *regexp.Regexp, placeholder, value string) string {
+	if value == "" {
+		return pattern.ReplaceAllString(content, "")
+	}
+	return strings.ReplaceAll(content, placeholder, value)
+}
+
 const (
 	confirmedMaxExistingCode = 200
 	confirmedMaxContent      = 300

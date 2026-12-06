@@ -30,6 +30,10 @@ bin/opencodereview
 /opencodereview
 
 /node_modules
+node_modules/
+platform/*/dist/
+platform/web/.next/
+platform/web/next-env.d.ts
 
 # Mac OS X
 .DS_Store

@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { decryptSecret, IndexJobPayload, ReviewJobPayload, ThreadReplyJobPayload } from "@quality/shared";
+import { signSessionToken } from "../src/auth";
+import { JobDispatcher } from "../src/queue";
+import { buildApp } from "../src/server";
+import { ControlPlaneStore, RepositoryRow, ReviewJobRow, TeamMemoryRow, TenantRow } from "../src/store";
+
+class InMemoryStore implements ControlPlaneStore {
+  tenants = new Map<string, TenantRow>();
+  installations = new Map<number, { tenantId: string; status: string }>();
+  repos = new Map<string, RepositoryRow>();
+  jobs = new Map<string, ReviewJobRow>();
+  memories = new Map<string, TeamMemoryRow>();
+
+  async syncInstallation(input: {
+    installationId: number;
+    accountId: number;
+    accountLogin: string;
+    accountType: string;
+    repositories: Array<{ repoId: string; fullName: string; defaultBranch?: string }>;
+  }) {
+    const tenantId = `gh-${input.accountId}`;
+    this.tenants.set(tenantId, {
+      id: tenantId,
+      github_account_id: input.accountId,
+      account_login: input.accountLogin,
+      account_type: input.accountType,
+      plan: "free",
+      monthly_token_limit: 5_000_000,
+      tokens_used_this_month: 0,
+    });
+    this.installations.set(input.installationId, { tenantId, status: "active" });
+    for (const r of input.repositories) {
+      this.repos.set(r.repoId, {
+        repo_id: r.repoId,
+        tenant_id: tenantId,
+        installation_id: input.installationId,
+        full_name: r.fullName,
+        default_branch: r.defaultBranch || "main",
+        enabled: true,
+        settings: {},
+        last_indexed_sha: null,
+      });
+    }
+    return { tenantId };
+  }
+
+  async setInstallationStatus(installationId: number, status: "active" | "suspended" | "deleted") {
+    const cur = this.installations.get(installationId);
+    if (cur) cur.status = status;
+  }
+
+  async addInstallationRepositories(
+    installationId: number,
+    repositories: Array<{ repoId: string; fullName: string; defaultBranch?: string }>
+  ) {
+    const inst = this.installations.get(installationId);
+    if (!inst) return null;
+    for (const r of repositories) {
+      this.repos.set(r.repoId, {
+        repo_id: r.repoId,
+        tenant_id: inst.tenantId,
+        installation_id: installationId,
+        full_name: r.fullName,
+        default_branch: r.defaultBranch || "main",
+        enabled: true,
+        settings: {},
+        last_indexed_sha: null,
+      });
+    }
+    return { tenantId: inst.tenantId };
+  }
+
+  async removeInstallationRepositories(repoIds: string[]) {
+    for (const id of repoIds) {
+      const r = this.repos.get(id);
+      if (r) r.enabled = false;
+    }
+  }
+
+  async getRepositoryById(repoId: string) {
+    return this.repos.get(repoId) || null;
+  }
+  async getRepositoryByFullName(fullName: string) {
+    for (const r of this.repos.values()) if (r.full_name === fullName) return r;
+    return null;
+  }
+  async getInstallationStatus(installationId: number) {
+    return this.installations.get(installationId)?.status || null;
+  }
+  async getTenant(tenantId: string) {
+    return this.tenants.get(tenantId) || null;
+  }
+  async upsertTenantFromOAuth(input: { accountId: number; accountLogin: string; accountType: string }) {
+    const id = `gh-${input.accountId}`;
+    const existing = this.tenants.get(id);
+    if (existing) return existing;
+    const row: TenantRow = {
+      id,
+      github_account_id: input.accountId,
+      account_login: input.accountLogin,
+      account_type: input.accountType,
+      plan: "free",
+      monthly_token_limit: 5_000_000,
+      tokens_used_this_month: 0,
+    };
+    this.tenants.set(id, row);
+    return row;
+  }
+  async listRepositoriesForTenant(tenantId: string) {
+    return Array.from(this.repos.values()).filter((r) => r.tenant_id === tenantId);
+  }
+  async updateRepository(repoId: string, tenantId: string, patch: { enabled?: boolean; settings?: any }) {
+    const r = this.repos.get(repoId);
+    if (!r || r.tenant_id !== tenantId) return null;
+    if (patch.enabled !== undefined) r.enabled = patch.enabled;
+    if (patch.settings !== undefined) r.settings = patch.settings;
+    return r;
+  }
+  async supersedeQueuedReviewJobs(repoId: string, prNumber: number) {
+    const superseded: string[] = [];
+    for (const j of this.jobs.values()) {
+      if (j.repo_id === repoId && j.pr_number === prNumber && j.status === "queued") {
+        j.status = "superseded";
+        superseded.push(j.id);
+      }
+    }
+    return superseded;
+  }
+  async createReviewJob(input: { id: string; repoId: string; prNumber: number; headSha: string }) {
+    this.jobs.set(input.id, {
+      id: input.id,
+      repo_id: input.repoId,
+      pr_number: input.prNumber,
+      head_sha: input.headSha,
+      status: "queued",
+      tokens_used: 0,
+      comments_posted: 0,
+      summary_url: null,
+      error_message: null,
+      started_at: null,
+      finished_at: null,
+      created_at: new Date().toISOString(),
+    });
+  }
+  async listReviewJobs(repoId: string) {
+    return Array.from(this.jobs.values()).filter((j) => j.repo_id === repoId);
+  }
+  async listTeamMemories(repoId: string) {
+    return Array.from(this.memories.values()).filter((m) => m.repo_id === repoId);
+  }
+  async createTeamMemory(input: any) {
+    const row: TeamMemoryRow = {
+      id: `mem-${this.memories.size + 1}`,
+      repo_id: input.repoId,
+      org_id: input.orgId,
+      path_glob: input.pathGlob,
+      rule_text: input.ruleText,
+      polarity: input.polarity,
+      source_pr: input.sourcePr ?? null,
+      source_comment_id: input.sourceCommentId ?? null,
+      confidence: input.confidence ?? 0.9,
+      active: true,
+      created_at: new Date().toISOString(),
+    };
+    this.memories.set(row.id, row);
+    return row;
+  }
+  async updateTeamMemory(memoryId: string, tenantId: string, patch: any) {
+    const m = this.memories.get(memoryId);
+    if (!m || m.org_id !== tenantId) return null;
+    Object.assign(m, patch);
+    return m;
+  }
+  async deleteTeamMemory(memoryId: string, tenantId: string) {
+    const m = this.memories.get(memoryId);
+    if (!m || m.org_id !== tenantId) return false;
+    this.memories.delete(memoryId);
+    return true;
+  }
+}
+
+class MemoryDispatcher implements JobDispatcher {
+  reviews: Array<{ payload: ReviewJobPayload; superseded: string[] }> = [];
+  threadReplies: ThreadReplyJobPayload[] = [];
+  indexes: IndexJobPayload[] = [];
+  async enqueueReview(payload: ReviewJobPayload, superseded: string[]) {
+    this.reviews.push({ payload, superseded });
+  }
+  async enqueueThreadReply(payload: ThreadReplyJobPayload) {
+    this.threadReplies.push(payload);
+  }
+  async enqueueIndex(payload: IndexJobPayload) {
+    this.indexes.push(payload);
+  }
+  async close() {}
+}
+
+function signWebhook(body: string, secret: string): string {
+  return "sha256=" + crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
+}
+
+test("API webhooks enforce HMAC, sync installations, supersede PR jobs, gate commands, and encrypt BYOK keys", async () => {
+  const store = new InMemoryStore();
+  const dispatcher = new MemoryDispatcher();
+  const webhookSecret = "whsec-test-123";
+  const masterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const sessionSecret = "sess-secret";
+
+  const app = buildApp({
+    store,
+    dispatcher,
+    webhookSecret,
+    appSlug: "quality",
+    masterKey,
+    sessionSecret,
+    fetchPullRequestDetails: async () => ({
+      baseRef: "main",
+      baseSha: "base111",
+      headSha: "head222",
+      defaultBranch: "main",
+    }),
+    fetchReviewCommentParent: async (_inst, _o, _r, id) =>
+      id === 501
+        ? { authorLogin: "quality[bot]", authorType: "Bot", body: "Flagged issue <!-- ocr-1-1-abc -->" }
+        : { authorLogin: "human", authorType: "User", body: "Random comment" },
+  });
+
+  // 1. Reject bad signature
+  const badSig = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: { "content-type": "application/json", "x-github-event": "ping", "x-hub-signature-256": "sha256=deadbeef" },
+    payload: "{}",
+  });
+  assert.equal(badSig.statusCode, 401);
+
+  // 2. installation.created syncs repo and enqueues initial index job
+  const installBody = JSON.stringify({
+    action: "created",
+    installation: { id: 42, account: { id: 1001, login: "acme", type: "Organization" } },
+    repositories: [{ id: 777, full_name: "acme/web", default_branch: "main" }],
+  });
+  const installRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "installation",
+      "x-hub-signature-256": signWebhook(installBody, webhookSecret),
+    },
+    payload: installBody,
+  });
+  assert.equal(installRes.statusCode, 200);
+  assert.equal(dispatcher.indexes.length, 1);
+  assert.equal(dispatcher.indexes[0].mode, "full");
+
+  // 3. pull_request opened then synchronize supersedes first job
+  const prOpen = JSON.stringify({
+    action: "opened",
+    repository: { id: 777, full_name: "acme/web" },
+    pull_request: { number: 12, draft: false, base: { ref: "main", sha: "aaa" }, head: { sha: "bbb" } },
+    sender: { login: "alice" },
+  });
+  const res1 = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "pull_request",
+      "x-hub-signature-256": signWebhook(prOpen, webhookSecret),
+    },
+    payload: prOpen,
+  });
+  assert.equal(res1.statusCode, 202);
+  const firstJobId = res1.json().jobId;
+
+  const prSync = JSON.stringify({
+    action: "synchronize",
+    repository: { id: 777, full_name: "acme/web" },
+    pull_request: { number: 12, draft: false, base: { ref: "main", sha: "aaa" }, head: { sha: "ccc" } },
+    sender: { login: "alice" },
+  });
+  const res2 = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "pull_request",
+      "x-hub-signature-256": signWebhook(prSync, webhookSecret),
+    },
+    payload: prSync,
+  });
+  assert.equal(res2.statusCode, 202);
+  assert.deepEqual(res2.json().superseded, [firstJobId]);
+  assert.equal(store.jobs.get(firstJobId)?.status, "superseded");
+
+  // 4. issue_comment slash command gated by author_association
+  const unauthorizedComment = JSON.stringify({
+    action: "created",
+    repository: { id: 777, full_name: "acme/web" },
+    issue: { number: 12, pull_request: {} },
+    comment: { body: "/quality", author_association: "NONE", user: { login: "stranger", type: "User" } },
+    sender: { login: "stranger", type: "User" },
+  });
+  const unauthRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "issue_comment",
+      "x-hub-signature-256": signWebhook(unauthorizedComment, webhookSecret),
+    },
+    payload: unauthorizedComment,
+  });
+  assert.equal(unauthRes.json().ignored, "unauthorized_association");
+
+  const memberComment = JSON.stringify({
+    action: "created",
+    repository: { id: 777, full_name: "acme/web" },
+    issue: { number: 12, pull_request: {} },
+    comment: { body: "/quality", author_association: "MEMBER", user: { login: "bob", type: "User" } },
+    sender: { login: "bob", type: "User" },
+  });
+  const memberRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "issue_comment",
+      "x-hub-signature-256": signWebhook(memberComment, webhookSecret),
+    },
+    payload: memberComment,
+  });
+  assert.equal(memberRes.statusCode, 202);
+  assert.equal(dispatcher.reviews.length, 3);
+
+  // 5. pull_request_review_comment ignores bots and routes quality replies
+  const botReply = JSON.stringify({
+    action: "created",
+    repository: { id: 777, full_name: "acme/web" },
+    pull_request: { number: 12, head: { sha: "ccc" } },
+    comment: { id: 901, in_reply_to_id: 501, body: "bot reply", user: { login: "quality[bot]", type: "Bot" } },
+    sender: { login: "quality[bot]", type: "Bot" },
+  });
+  const botRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "pull_request_review_comment",
+      "x-hub-signature-256": signWebhook(botReply, webhookSecret),
+    },
+    payload: botReply,
+  });
+  assert.equal(botRes.json().ignored, "bot_comment");
+
+  const humanReply = JSON.stringify({
+    action: "created",
+    repository: { id: 777, full_name: "acme/web" },
+    pull_request: { number: 12, head: { sha: "ccc" } },
+    comment: {
+      id: 902,
+      in_reply_to_id: 501,
+      path: "src/app.ts",
+      line: 10,
+      body: "@quality learn: gateway validates auth tokens",
+      author_association: "MEMBER",
+      user: { login: "bob", type: "User" },
+    },
+    sender: { login: "bob", type: "User" },
+  });
+  const replyRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "pull_request_review_comment",
+      "x-hub-signature-256": signWebhook(humanReply, webhookSecret),
+    },
+    payload: humanReply,
+  });
+  assert.equal(replyRes.statusCode, 202);
+  assert.equal(dispatcher.threadReplies.length, 1);
+
+  // 6. push to default branch triggers incremental index
+  const pushMain = JSON.stringify({
+    ref: "refs/heads/main",
+    before: "aaa",
+    after: "ddd1234567890",
+    repository: { id: 777, full_name: "acme/web" },
+  });
+  const pushRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "push",
+      "x-hub-signature-256": signWebhook(pushMain, webhookSecret),
+    },
+    payload: pushMain,
+  });
+  assert.equal(pushRes.statusCode, 202);
+  assert.equal(dispatcher.indexes.length, 2);
+  assert.equal(dispatcher.indexes[1].mode, "incremental");
+
+  // 7. Dashboard BYOK encryption & memories CRUD
+  const token = signSessionToken({ tenantId: "gh-1001", login: "acme", exp: Date.now() + 60_000 }, sessionSecret);
+  const patchRes = await app.inject({
+    method: "PATCH",
+    url: "/api/repos/777",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    payload: JSON.stringify({
+      settings: {
+        effort: "high",
+        byok: { provider: "openai", model: "gpt-4o", apiKey: "sk-super-secret" },
+      },
+    }),
+  });
+  assert.equal(patchRes.statusCode, 200);
+  const sanitized = patchRes.json().repository;
+  assert.equal(sanitized.settings.byok.has_api_key, true);
+  assert.equal(sanitized.settings.byok.encrypted_api_key, undefined);
+  assert.equal(sanitized.settings.byok.apiKey, undefined);
+
+  const storedEncrypted = store.repos.get("777")!.settings.byok!.encrypted_api_key!;
+  assert.equal(decryptSecret(storedEncrypted, masterKey, "tenant:gh-1001"), "sk-super-secret");
+
+  const memCreate = await app.inject({
+    method: "POST",
+    url: "/api/repos/777/memories",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    payload: JSON.stringify({ path_glob: "api/**", rule_text: "Use zod schemas", polarity: "positive" }),
+  });
+  assert.equal(memCreate.statusCode, 201);
+  const memId = memCreate.json().memory.id;
+
+  const memList = await app.inject({
+    method: "GET",
+    url: "/api/repos/777/memories",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(memList.json().memories.length, 1);
+
+  const memDel = await app.inject({
+    method: "DELETE",
+    url: `/api/memories/${memId}`,
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(memDel.statusCode, 200);
+});

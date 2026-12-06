@@ -227,6 +227,8 @@ func registerReviewFlags(cmd *cobra.Command, opts *reviewOptions) {
 	cmd.Flags().BoolVar(&opts.noFilter, "no-filter", false, "keep all review comments without LLM post-filtering")
 	cmd.Flags().IntVar(&opts.analysisMaxTokensBudget, "analysis-max-tokens-budget", 0, "cap total input and output tokens for Analysis only (0 = unlimited)")
 	cmd.Flags().BoolVar(&opts.analysis, "analysis", false, "include Behavior, Impact, and maintainer decisions (commit or range only; text/json); incomplete Analysis warns without changing the Review exit status")
+	cmd.Flags().StringVar(&opts.contextFile, "context-file", "", "path to JSON context file with precomputed blast radius, SAST findings, and team memories")
+	cmd.Flags().BoolVar(&opts.walkthrough, "walkthrough", false, "emit PR walkthrough file summaries and Mermaid diagram in output")
 	addPreviewFlag(cmd, &opts.preview)
 }
 

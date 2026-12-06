@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+import fs from "fs";
+import fsp from "fs/promises";
+import path from "path";
+import { Pool } from "pg";
+import {
+  BYOKCredentials,
+  decryptSecret,
+  ReviewJobPayload,
+  RepositorySettings,
+} from "@quality/shared";
+import { buildAndWriteContextFile } from "./context-builder";
+import { prepareEphemeralWorkspace, EphemeralWorkspace } from "./git-checkout";
+import { createOctokitAdapter, mintInstallationToken, PosterGitHubClient } from "./github-auth";
+import { postReviewCommentsPoster, resolvePRCheckpoint } from "./checkpoint";
+import { runQualityBinary, QualityRunResult } from "./quality-runner";
+import { runDeterministicSAST } from "./sast";
+
+export interface WorkerRuntimeDeps {
+  pool?: Pool;
+  masterKey: string;
+  binaryPath: string;
+  appId: string;
+  privateKey: string;
+  appSlug: string;
+  indexerUrl?: string;
+  indexerToken?: string;
+  workRoot?: string;
+  defaultLLM?: BYOKCredentials;
+  // Injectable overrides for deterministic integration testing:
+  mintToken?: (installationId: number) => Promise<string>;
+  createGitHubClient?: (token: string) => PosterGitHubClient;
+  cloneUrlForRepo?: (fullName: string) => string;
+  runQuality?: typeof runQualityBinary;
+  runSAST?: typeof runDeterministicSAST;
+}
+
+export interface ReviewJobOutcome {
+  jobId: string;
+  status: "completed" | "skipped_noop" | "failed";
+  tokensUsed: number;
+  commentsPosted: number;
+  summaryUrl: string;
+  checkpointAfter: string;
+}
+
+export function resolveLLMCredentials(
+  payload: ReviewJobPayload,
+  masterKey: string,
+  fallback?: BYOKCredentials
+): BYOKCredentials {
+  const byok = payload.settings.byok;
+  if (byok?.encrypted_api_key) {
+    const apiKey = decryptSecret(byok.encrypted_api_key, masterKey, `tenant:${payload.tenantId}`);
+    return {
+      provider: byok.provider,
+      protocol: byok.protocol,
+      url: byok.url,
+      model: byok.model,
+      authHeader: byok.auth_header,
+      apiKey,
+    };
+  }
+  if (fallback && fallback.apiKey) {
+    return fallback;
+  }
+  throw new Error("No LLM credentials configured for tenant or platform default");
+}
+
+async function maybeWriteRuleFile(jobDir: string, settings: RepositorySettings): Promise<string | undefined> {
+  if (!settings.custom_rules) return undefined;
+  const rulePath = path.join(jobDir, "custom-rule.json");
+  await fsp.writeFile(rulePath, JSON.stringify(settings.custom_rules, null, 2), { mode: 0o600 });
+  return rulePath;
+}
+
+export async function processReviewJob(
+  payload: ReviewJobPayload,
+  deps: WorkerRuntimeDeps
+): Promise<ReviewJobOutcome> {
+  if (deps.pool) {
+    await deps.pool.query(
+      `UPDATE review_jobs SET status = 'running', started_at = NOW() WHERE id = $1`,
+      [payload.jobId]
+    );
+  }
+
+  let workspace: EphemeralWorkspace | undefined;
+  try {
+    const token = deps.mintToken
+      ? await deps.mintToken(payload.installationId)
+      : await mintInstallationToken(
+          { appId: deps.appId, privateKey: deps.privateKey, appSlug: deps.appSlug },
+          payload.installationId
+        );
+
+    const github = deps.createGitHubClient
+      ? deps.createGitHubClient(token)
+      : createOctokitAdapter(token, deps.appSlug).github;
+
+    const cloneUrl = deps.cloneUrlForRepo
+      ? deps.cloneUrlForRepo(payload.fullName)
+      : `https://github.com/${payload.fullName}.git`;
+
+    workspace = await prepareEphemeralWorkspace({
+      jobId: payload.jobId,
+      workRoot: deps.workRoot,
+      cloneUrl,
+      token,
+      baseRef: payload.baseRef,
+      baseSha: payload.baseSha,
+      headSha: payload.headSha,
+      prNumber: payload.prNumber,
+    });
+
+    const llm = resolveLLMCredentials(payload, deps.masterKey, deps.defaultLLM);
+    const checkpointEnabled = payload.settings.checkpoint_range !== false;
+    const fingerprintInput = JSON.stringify({
+      effort: payload.settings.effort || "medium",
+      language: payload.settings.language || "",
+      model: llm.model || "",
+      rules: payload.settings.custom_rules || null,
+    });
+
+    const checkpoint = await resolvePRCheckpoint({
+      github,
+      owner: payload.owner,
+      repo: payload.repo,
+      repoDir: workspace.repoDir,
+      prNumber: payload.prNumber,
+      baseRef: payload.baseRef,
+      mergeBase: workspace.mergeBase,
+      headSha: workspace.headSha,
+      appSlug: deps.appSlug,
+      fingerprintInput,
+      enabled: checkpointEnabled,
+    });
+
+    const outputs: Record<string, string> = {};
+    const core = {
+      info: (msg: string) => console.log(`[worker:${payload.jobId}] ${msg}`),
+      warning: (msg: string) => console.warn(`[worker:${payload.jobId}] WARN: ${msg}`),
+      setOutput: (name: string, val: string) => {
+        outputs[name] = val;
+      },
+    };
+    const context = {
+      repo: { owner: payload.owner, repo: payload.repo },
+      issue: { number: payload.prNumber },
+      eventName: "pull_request",
+      runId: payload.jobId,
+      runAttempt: "1",
+      payload: { pull_request: { head: { sha: workspace.headSha } } },
+    };
+
+    if (checkpoint.noop) {
+      await postReviewCommentsPoster({
+        github,
+        context,
+        core,
+        fs,
+        prNumber: payload.prNumber,
+        checkpointEnabled,
+        checkpointNoop: true,
+        appSlug: deps.appSlug,
+      });
+      if (deps.pool) {
+        await deps.pool.query(
+          `UPDATE review_jobs SET status = 'completed', finished_at = NOW() WHERE id = $1`,
+          [payload.jobId]
+        );
+      }
+      return {
+        jobId: payload.jobId,
+        status: "skipped_noop",
+        tokensUsed: 0,
+        commentsPosted: 0,
+        summaryUrl: "",
+        checkpointAfter: "",
+      };
+    }
+
+    const sastFindings = payload.settings.sast_enabled !== false
+      ? await (deps.runSAST || runDeterministicSAST)(workspace.repoDir, workspace.changedFiles)
+      : [];
+
+    await buildAndWriteContextFile({
+      repoId: payload.repoId,
+      tenantId: payload.tenantId,
+      prNumber: payload.prNumber,
+      changedFiles: workspace.changedFiles,
+      contextFilePath: workspace.contextFilePath,
+      indexerUrl: deps.indexerUrl,
+      indexerToken: deps.indexerToken,
+      pool: deps.pool,
+      sastFindings,
+    });
+
+    const ruleFilePath = await maybeWriteRuleFile(workspace.jobDir, payload.settings);
+    const runResult: QualityRunResult = await (deps.runQuality || runQualityBinary)({
+      binaryPath: deps.binaryPath,
+      repoDir: workspace.repoDir,
+      ocrHome: workspace.ocrHome,
+      fromRef: checkpoint.from,
+      toRef: checkpoint.to,
+      contextFilePath: workspace.contextFilePath,
+      resultPath: workspace.resultPath,
+      stderrPath: workspace.stderrPath,
+      settings: payload.settings,
+      llm,
+      graphUrl: deps.indexerUrl,
+      graphToken: deps.indexerToken,
+      repoId: payload.repoId,
+      ruleFilePath,
+    });
+
+    await postReviewCommentsPoster({
+      github,
+      context,
+      core,
+      fs,
+      prNumber: payload.prNumber,
+      resultPath: workspace.resultPath,
+      stderrPath: workspace.stderrPath,
+      reviewExitCode: runResult.exitCode,
+      stickySummary: true,
+      incremental: payload.settings.incremental !== false,
+      routeSeverityBelow: payload.settings.route_severity_below || "",
+      routeCategories: payload.settings.route_categories || "",
+      checkpointEnabled,
+      checkpointCarry: checkpoint.carry,
+      checkpointBaseRef: payload.baseRef,
+      checkpointMergeBase: workspace.mergeBase,
+      checkpointFingerprint: checkpoint.fingerprint,
+      checkpointNoop: false,
+      rangeMode: checkpoint.mode,
+      rangeFrom: checkpoint.from,
+      rangeTo: checkpoint.to,
+      resolveOutdated: payload.settings.resolve_outdated || "true",
+      appSlug: deps.appSlug,
+      includeWalkthrough: true,
+    });
+
+    const tokensUsed = Number(runResult.rawJson?.summary?.total_tokens || 0);
+    const commentsPosted = Number(outputs.comments_inline || 0);
+    const summaryUrl = outputs.summary_comment_url || "";
+    const checkpointAfter = outputs.checkpoint_after || "";
+
+    if (deps.pool) {
+      await deps.pool.query(
+        `UPDATE review_jobs
+         SET status = $2, tokens_used = $3, comments_posted = $4, summary_url = $5, finished_at = NOW()
+         WHERE id = $1`,
+        [payload.jobId, runResult.exitCode === 0 ? "completed" : "failed", tokensUsed, commentsPosted, summaryUrl]
+      );
+      if (tokensUsed > 0) {
+        await deps.pool.query(
+          `UPDATE tenants SET tokens_used_this_month = tokens_used_this_month + $2, updated_at = NOW() WHERE id = $1`,
+          [payload.tenantId, tokensUsed]
+        );
+      }
+    }
+
+    return {
+      jobId: payload.jobId,
+      status: runResult.exitCode === 0 ? "completed" : "failed",
+      tokensUsed,
+      commentsPosted,
+      summaryUrl,
+      checkpointAfter,
+    };
+  } catch (err) {
+    if (deps.pool) {
+      await deps.pool
+        .query(
+          `UPDATE review_jobs SET status = 'failed', error_message = $2, finished_at = NOW() WHERE id = $1`,
+          [payload.jobId, err instanceof Error ? err.message : String(err)]
+        )
+        .catch(() => undefined);
+    }
+    throw err;
+  } finally {
+    if (workspace) {
+      await workspace.cleanup().catch(() => undefined);
+    }
+  }
+}

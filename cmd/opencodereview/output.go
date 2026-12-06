@@ -365,6 +365,7 @@ type jsonOutput struct {
 	Groups         []agent.FileGroupInfo `json:"groups,omitempty"`
 	Warnings       []agent.AgentWarning  `json:"warnings,omitempty"`
 	ProjectSummary string                `json:"project_summary,omitempty"`
+	Walkthrough    *Walkthrough          `json:"walkthrough,omitempty"`
 	Resume         *agent.ResumeInfo     `json:"resume,omitempty"`
 	SessionID      string                `json:"session_id,omitempty"`
 	Manifest       *session.RunManifest  `json:"manifest,omitempty"`
@@ -395,6 +396,17 @@ func outputJSONWithWarnings(comments []model.LlmComment, warnings []agent.AgentW
 	traceID string, resumeInfo *agent.ResumeInfo, sessionID string,
 	manifest *session.RunManifest, budgetExceeded bool, llmIdentity *jsonLLMIdentity, out io.Writer,
 	retryReport *llm.RetryReport, groups []agent.FileGroupInfo, analysis ...*analysisOutput) error {
+	return outputJSONWithWalkthrough(comments, warnings, filesReviewed, inputTokens, outputTokens, totalTokens,
+		cacheReadTokens, cacheWriteTokens, duration, projectSummary, toolCalls, toolFailures, traceID,
+		resumeInfo, sessionID, manifest, budgetExceeded, llmIdentity, out, retryReport, groups, nil, analysis...)
+}
+
+func outputJSONWithWalkthrough(comments []model.LlmComment, warnings []agent.AgentWarning,
+	filesReviewed, inputTokens, outputTokens, totalTokens, cacheReadTokens, cacheWriteTokens int64,
+	duration time.Duration, projectSummary string, toolCalls map[string]int64, toolFailures []llmloop.ToolFailureDetail,
+	traceID string, resumeInfo *agent.ResumeInfo, sessionID string,
+	manifest *session.RunManifest, budgetExceeded bool, llmIdentity *jsonLLMIdentity, out io.Writer,
+	retryReport *llm.RetryReport, groups []agent.FileGroupInfo, walkthrough *Walkthrough, analysis ...*analysisOutput) error {
 	publishedWarnings := warningsForOutput(warnings, manifest)
 	payload := jsonOutput{
 		Status:   "success",
@@ -414,6 +426,7 @@ func outputJSONWithWarnings(comments []model.LlmComment, warnings []agent.AgentW
 		},
 		Groups:         groups,
 		ProjectSummary: projectSummary,
+		Walkthrough:    walkthrough,
 		Resume:         resumeInfo,
 		SessionID:      sessionID,
 		Manifest:       manifest,

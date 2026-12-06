@@ -21,6 +21,9 @@ func TestOfName(t *testing.T) {
 		{"task_done", TaskDone},
 		{"context_read", ContextRead},
 		{"submit_analysis", SubmitAnalysis},
+		{"graph_find_callers", GraphFindCallers},
+		{"graph_impact_radius", GraphImpactRadius},
+		{"semantic_code_search", SemanticCodeSearch},
 		{"nonexistent", Unknown},
 		{"", Unknown},
 	}

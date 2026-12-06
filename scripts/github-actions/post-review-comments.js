@@ -132,6 +132,11 @@ async function runPostReviewComments({
   // the wider "any bot" check rather than pinning to a slug that would reject
   // our own summary too.
   appSlug = "",
+  // Optional walkthrough Markdown prepended to the summary comment. When
+  // includeWalkthrough is true and walkthroughMarkdown is empty, a walkthrough
+  // block is formatted from result.walkthrough if present.
+  walkthroughMarkdown = "",
+  includeWalkthrough = false,
 }) {
   const log = (msg) => {
     if (core && typeof core.info === "function") core.info(msg);
@@ -334,6 +339,12 @@ async function runPostReviewComments({
   const comments = result.comments || [];
   const warnings = result.warnings || [];
   const { heading, details } = formatReviewCoverage(result, checkpointRange);
+  const walkthroughBlock = walkthroughMarkdown
+    ? String(walkthroughMarkdown).trim()
+    : includeWalkthrough && result.walkthrough
+      ? formatWalkthroughMarkdown(result.walkthrough)
+      : "";
+  const walkthroughPrefix = walkthroughBlock ? `${walkthroughBlock}\n\n---\n\n` : "";
   stats.total = comments.length;
 
   // No comments: post a summary. Warnings, when present, are part of it:
@@ -360,7 +371,7 @@ async function runPostReviewComments({
       owner,
       repo,
       prNumber,
-      body: `${SUMMARY_MARKER}\n${summary}`,
+      body: `${SUMMARY_MARKER}\n${walkthroughPrefix}${summary}`,
       sections: [warningBlock],
       suffix: appendCheckpoint("", result.manifest),
       runTag: heading ? RUN_TAG : null,
@@ -568,7 +579,7 @@ async function runPostReviewComments({
   // reason it ended up in the summary (so the reader always knows why it is
   // here). Routed findings render BEFORE the failed block so the order is:
   // counts → no-line summary → routed summary → failed.
-  const summaryHeader = buildSummaryBody({
+  const summaryHeader = walkthroughPrefix + buildSummaryBody({
     total: stats.total,
     inline: successCount,
     summary: commentsWithoutLine.length,
@@ -2410,6 +2421,33 @@ function formatCommentMarkdown(comment, error) {
 //   skipped — comments suppressed by incremental overlap filtering
 //   failed  — comments that had line info but could not be posted (also
 //             rendered in the body below, each tagged with its failure reason)
+function formatWalkthroughMarkdown(walkthrough) {
+  if (!walkthrough || typeof walkthrough !== "object") return "";
+  const parts = ["### PR Walkthrough"];
+  if (typeof walkthrough.summary === "string" && walkthrough.summary.trim()) {
+    parts.push(walkthrough.summary.trim());
+  }
+  if (typeof walkthrough.diagram === "string" && walkthrough.diagram.trim()) {
+    parts.push("```mermaid\n" + walkthrough.diagram.trim() + "\n```");
+  }
+  if (Array.isArray(walkthrough.files) && walkthrough.files.length > 0) {
+    const rows = walkthrough.files.map((f) => {
+      const p = String(f.path || "").replace(/\|/g, "\\|");
+      const ct = String(f.change_type || "modified").replace(/\|/g, "\\|");
+      const s = String(f.summary || "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+      return `| \`${p}\` | ${ct} | ${s} |`;
+    });
+    parts.push(
+      "<details>\n<summary>Changed files (" +
+        walkthrough.files.length +
+        ")</summary>\n\n| File | Change | Summary |\n| --- | --- | --- |\n" +
+        rows.join("\n") +
+        "\n\n</details>"
+    );
+  }
+  return parts.join("\n\n");
+}
+
 function buildSummaryBody({ total, inline, summary, skipped, routed = 0, failed, warnings, heading, scopeNote = "" }) {
   let body = findingCount(total, heading, scopeNote);
   if (total > 0) {
@@ -3533,6 +3571,7 @@ module.exports = {
   routeComment,
   formatComment,
   formatCommentMarkdown,
+  formatWalkthroughMarkdown,
   buildSummaryBody,
   buildPreReviewSummaryBody,
   formatSummaryComments,

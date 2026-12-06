@@ -20,6 +20,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/mcp"
 	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/reviewcontext"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/telemetry"
 	"github.com/alibaba/open-code-review/internal/tool"
@@ -55,6 +56,8 @@ type reviewOptions struct {
 	preview                 bool
 	analysis                bool
 	analysisMaxTokensBudget int
+	contextFile             string
+	walkthrough             bool
 }
 
 var reviewOpts reviewOptions
@@ -239,7 +242,21 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 			return err
 		}
 	}
+	reviewCtx, err := reviewcontext.LoadFile(opts.contextFile)
+	if err != nil {
+		return err
+	}
+
 	tools := buildToolRegistryWithCodeAccess(rt.Collector, codeTools.reader, codeTools.access)
+	if graphURL, graphToken, repoID := reviewcontext.ResolveGraphConfig(reviewCtx); graphURL != "" {
+		graphDefs, gerr := loadToolDefs(tool.GraphToolNames)
+		if gerr != nil {
+			return fmt.Errorf("graph tools: %w", gerr)
+		}
+		planToolDefs = append(planToolDefs, graphDefs...)
+		mainToolDefs = append(mainToolDefs, graphDefs...)
+		tool.RegisterGraphTools(tools, tool.NewHTTPGraphClient(graphURL, graphToken, repoID))
+	}
 
 	mcpClients := initMCPClients(ctx, rt.AppCfg, tools, cc.RepoDir, Version)
 	defer closeReviewMCPClients(mcpClients)
@@ -277,6 +294,7 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		MaxTokensBudget:       int64(opts.maxTokensBudget),
 		SkipFilter:            opts.noFilter,
 		RuntimeConfig:         rt.RuntimeConfig,
+		ReviewContext:         reviewCtx,
 	})
 
 	closeRaw := bindRawWriter(rt.RawHolder, cc.RepoDir, ag.Session())
@@ -316,6 +334,12 @@ func executeReviewContext(ctx context.Context, opts reviewOptions) (retErr error
 		}
 	} else {
 		comments, runErr = ag.Run(runCtx)
+	}
+	if opts.walkthrough && len(ag.Diffs()) > 0 {
+		wt := generateWalkthrough(runCtx, rt.Client, rt.Model, cc.Template.CompletionTokenLimit(), ag.Diffs(), comments, opts.background)
+		if wt != nil {
+			resultProvider = &walkthroughResult{ResultProvider: resultProvider, walkthrough: wt}
+		}
 	}
 	manifest := ag.RunManifest()
 

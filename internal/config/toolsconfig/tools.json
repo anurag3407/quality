@@ -265,5 +265,66 @@
         "additionalProperties": false
       }
     }
+  },
+  {
+    "name": "graph_find_callers",
+    "definition": {
+      "name": "graph_find_callers",
+      "description": "Query the persistent repository AST/call graph for cross-file callers and references of a symbol.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "description": "Symbol name (function, method, class, struct, or exported identifier) to find callers for."
+          },
+          "path": {
+            "type": "string",
+            "description": "Optional repository-relative file path to disambiguate the symbol definition."
+          }
+        },
+        "required": [
+          "symbol"
+        ]
+      }
+    }
+  },
+  {
+    "name": "graph_impact_radius",
+    "definition": {
+      "name": "graph_impact_radius",
+      "description": "Query the persistent repository dependency graph for downstream dependents and API consumers affected by changes to a file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Repository-relative path of the changed file."
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  {
+    "name": "semantic_code_search",
+    "definition": {
+      "name": "semantic_code_search",
+      "description": "Run hybrid vector + symbol search across the indexed repository to find related implementations, callers, or conventions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Natural language or symbol query to search across the indexed repository."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
   }
 ]

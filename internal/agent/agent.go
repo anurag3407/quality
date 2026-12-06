@@ -29,6 +29,7 @@ import (
 	"github.com/alibaba/open-code-review/internal/llm"
 	"github.com/alibaba/open-code-review/internal/llmloop"
 	"github.com/alibaba/open-code-review/internal/model"
+	"github.com/alibaba/open-code-review/internal/reviewcontext"
 	"github.com/alibaba/open-code-review/internal/reviewtask"
 	"github.com/alibaba/open-code-review/internal/session"
 	"github.com/alibaba/open-code-review/internal/stdout"
@@ -164,6 +165,10 @@ type Args struct {
 	// LLM endpoint and app config; a zero value simply omits those fields from
 	// the hash input.
 	RuntimeConfig RuntimeConfig
+
+	// ReviewContext carries optional precomputed graph blast radius, SAST
+	// findings, and scoped team memories loaded from --context-file.
+	ReviewContext *reviewcontext.Context
 }
 
 // RuntimeConfig captures the allowlisted, non-secret runtime settings that
@@ -1375,10 +1380,36 @@ func resumedFromSession(resume *session.ResumeState) string {
 	return resume.SessionID
 }
 
+func (a *Agent) renderPromptContext(content string, paths []string) string {
+	var blast, sast, team, negative string
+	if a.args.ReviewContext != nil {
+		blast = a.args.ReviewContext.FormatBlastRadiusForFiles(paths)
+		sast = a.args.ReviewContext.FormatSASTFindingsForFiles(paths)
+		team = a.args.ReviewContext.FormatTeamMemoriesForFiles(paths)
+		negative = a.args.ReviewContext.FormatNegativeMemoriesForFiles(paths)
+	}
+	content = applyOptionalContextPlaceholder(content, blastRadiusBlockPattern, "{{blast_radius}}", blast)
+	content = applyOptionalContextPlaceholder(content, sastFindingsBlockPattern, "{{sast_findings}}", sast)
+	content = applyOptionalContextPlaceholder(content, teamMemoriesBlockPattern, "{{team_memories}}", team)
+	content = applyOptionalContextPlaceholder(content, negativeMemoriesBlockPattern, "{{negative_memories}}", negative)
+	return content
+}
+
+func groupFilePaths(diffs []model.Diff) []string {
+	paths := make([]string, 0, len(diffs))
+	for _, d := range diffs {
+		p := effectivePath(d)
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
 // buildMainTaskMessages renders the MAIN_TASK messages for one review round.
 // planResult is "" for round 2+ (stripped via stripEmptyPlanBlock).
 // confirmed is "" on round 1 (stripped via stripEmptyConfirmedBlock).
-func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, confirmed string) []llm.Message {
+func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, confirmed string, paths ...string) []llm.Message {
 	rawMsgs := a.args.Template.MainTask.Messages
 	messages := make([]llm.Message, 0, len(rawMsgs))
 	for _, m := range rawMsgs {
@@ -1388,6 +1419,7 @@ func (a *Agent) buildMainTaskMessages(rule, changeFiles, diffs, planResult, conf
 		content = strings.ReplaceAll(content, "{{change_files}}", changeFiles)
 		content = strings.ReplaceAll(content, "{{diffs}}", diffs)
 		content = strings.ReplaceAll(content, "{{requirement_background}}", a.args.Background)
+		content = a.renderPromptContext(content, paths)
 		if planResult == "" {
 			content = stripEmptyPlanBlock(content)
 		}
@@ -1550,7 +1582,7 @@ func (a *Agent) executeGroupSubtask(ctx context.Context, g FileGroup) (bool, *su
 		}
 
 		confirmedText := buildConfirmedCommentsBlock(confirmed)
-		messages := a.buildMainTaskMessages(rule, changeFilesExcludingGroup, concatenatedDiffs, roundPlan, confirmedText)
+		messages := a.buildMainTaskMessages(rule, changeFilesExcludingGroup, concatenatedDiffs, roundPlan, confirmedText, groupFilePaths(g.Diffs)...)
 
 		if stop := a.checkPromptBudget(ctx, messages, groupKey, round); stop != nil {
 			if round == 1 {
@@ -1823,6 +1855,7 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 	telemetry.SetAttr(span, "group.label", g.Label)
 
 	pt := a.args.Template.PlanTask
+	paths := groupFilePaths(g.Diffs)
 	messages := make([]llm.Message, 0, len(pt.Messages))
 	for _, m := range pt.Messages {
 		content := m.Content
@@ -1831,6 +1864,7 @@ func (a *Agent) executeGroupPlanPhase(ctx context.Context, g FileGroup, concaten
 		content = strings.ReplaceAll(content, "{{change_files}}", changeFiles)
 		content = strings.ReplaceAll(content, "{{diffs}}", concatenatedDiffs)
 		content = strings.ReplaceAll(content, "{{requirement_background}}", a.args.Background)
+		content = a.renderPromptContext(content, paths)
 		content = strings.ReplaceAll(content, "{{plan_tools}}", formatToolDefs(a.args.PlanToolDefs))
 		messages = append(messages, llm.NewTextMessage(m.Role, content))
 	}
@@ -1920,12 +1954,14 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 	commentsJSON := buildGroupFilterCommentsJSON(candidateComments)
 	concatenatedDiffs := buildConcatenatedDiffs(g.Diffs)
 
+	paths := groupFilePaths(g.Diffs)
 	messages := make([]llm.Message, 0, len(ft.Messages))
 	for _, m := range ft.Messages {
 		content := m.Content
 		content = strings.ReplaceAll(content, "{{path}}", groupKey)
 		content = strings.ReplaceAll(content, "{{diff}}", concatenatedDiffs)
 		content = strings.ReplaceAll(content, "{{comments}}", commentsJSON)
+		content = a.renderPromptContext(content, paths)
 		messages = append(messages, llm.NewTextMessage(m.Role, content))
 	}
 

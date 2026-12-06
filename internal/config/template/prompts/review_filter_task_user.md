@@ -77,6 +77,9 @@ Reaching Step 4 and needing more than a single inferential step to reach the con
 
 {{comments}}
 
+### Team Decisions & Suppressed Patterns (Optional)
+{{negative_memories}}
+
 ### Output
 
 You must call exactly one tool:

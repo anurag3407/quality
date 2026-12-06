@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 alibaba/open-code-review Contributors
+
+import crypto from "crypto";
+import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { GraphStore } from "./graph-store";
+
+export interface IndexerServerDeps {
+  store: GraphStore;
+  internalToken?: string;
+}
+
+function checkBearer(req: FastifyRequest, expectedToken?: string): boolean {
+  if (!expectedToken) return true;
+  const auth = req.headers.authorization || "";
+  if (!auth.startsWith("Bearer ")) return false;
+  const actual = Buffer.from(auth.slice("Bearer ".length).trim(), "utf8");
+  const expected = Buffer.from(expectedToken, "utf8");
+  if (actual.length !== expected.length) return false;
+  return crypto.timingSafeEqual(actual, expected);
+}
+
+export function buildIndexerApp(deps: IndexerServerDeps): FastifyInstance {
+  const app = Fastify({ logger: false });
+
+  app.get("/healthz", async () => ({ ok: true }));
+
+  const guard = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!checkBearer(req, deps.internalToken)) {
+      return reply.code(401).send({ error: "Unauthorized" });
+    }
+  };
+
+  app.post("/internal/graph/blast-radius", { preHandler: guard }, async (req, reply) => {
+    const body = (req.body || {}) as { repo_id?: string; paths?: string[] };
+    if (!body.repo_id) return reply.code(400).send({ error: "repo_id is required" });
+    const items = await deps.store.queryBlastRadius(body.repo_id, body.paths || []);
+    return { items };
+  });
+
+  app.post("/internal/graph/callers", { preHandler: guard }, async (req, reply) => {
+    const body = (req.body || {}) as { repo_id?: string; symbol?: string; path?: string };
+    if (!body.repo_id || !body.symbol) return reply.code(400).send({ error: "repo_id and symbol are required" });
+    const callers = await deps.store.queryCallers(body.repo_id, body.symbol, body.path);
+    return { callers };
+  });
+
+  app.post("/internal/graph/search", { preHandler: guard }, async (req, reply) => {
+    const body = (req.body || {}) as { repo_id?: string; query?: string; top_k?: number };
+    if (!body.repo_id || !body.query) return reply.code(400).send({ error: "repo_id and query are required" });
+    const chunks = await deps.store.semanticSearch(body.repo_id, body.query, Math.min(25, Math.max(1, Number(body.top_k || 10))));
+    return { chunks };
+  });
+
+  return app;
+}
