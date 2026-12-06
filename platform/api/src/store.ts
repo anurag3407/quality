@@ -19,10 +19,40 @@ export interface TenantRow {
   tokens_used_this_month: number;
 }
 
+export interface CommentFeedbackRow {
+  id: string;
+  repo_id: string;
+  pr_number: number;
+  github_comment_id: number;
+  path: string;
+  category: string | null;
+  severity: string | null;
+  comment_excerpt: string;
+  reactions_plus: number;
+  reactions_minus: number;
+  resolved_by_human: boolean;
+  merged_without_fix: boolean;
+  fixed_in_pr: boolean;
+  signal_score: number;
+  created_at: string;
+}
+
+export interface AuditEventRow {
+  id: string;
+  tenant_id: string;
+  actor_login: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
 export interface RepositoryRow {
   repo_id: string;
   tenant_id: string;
   installation_id: number;
+  vcs_provider?: string;
   full_name: string;
   default_branch: string;
   enabled: boolean;
@@ -104,6 +134,16 @@ export interface ControlPlaneStore {
     patch: { path_glob?: string; rule_text?: string; polarity?: "positive" | "negative"; active?: boolean }
   ): Promise<TeamMemoryRow | null>;
   deleteTeamMemory(memoryId: string, tenantId: string): Promise<boolean>;
+  listCommentFeedback(repoId: string, limit?: number): Promise<CommentFeedbackRow[]>;
+  recordAuditEvent(input: {
+    tenantId: string;
+    actorLogin: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<void>;
+  listAuditEvents(tenantId: string, limit?: number): Promise<AuditEventRow[]>;
 }
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
@@ -366,5 +406,44 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       [memoryId, tenantId]
     );
     return (res.rowCount || 0) > 0;
+  }
+
+  async listCommentFeedback(repoId: string, limit = 50): Promise<CommentFeedbackRow[]> {
+    const res = await this.pool.query<CommentFeedbackRow>(
+      `SELECT * FROM comment_feedback WHERE repo_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [repoId, limit]
+    );
+    return res.rows;
+  }
+
+  async recordAuditEvent(input: {
+    tenantId: string;
+    actorLogin: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    metadata?: Record<string, unknown>;
+  }): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO audit_events (id, tenant_id, actor_login, action, resource_type, resource_id, metadata)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+      [
+        `aud-${crypto.randomUUID()}`,
+        input.tenantId,
+        input.actorLogin,
+        input.action,
+        input.resourceType,
+        input.resourceId,
+        JSON.stringify(input.metadata || {}),
+      ]
+    );
+  }
+
+  async listAuditEvents(tenantId: string, limit = 50): Promise<AuditEventRow[]> {
+    const res = await this.pool.query<AuditEventRow>(
+      `SELECT * FROM audit_events WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [tenantId, limit]
+    );
+    return res.rows;
   }
 }

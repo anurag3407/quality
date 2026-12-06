@@ -2,7 +2,14 @@
 // Copyright 2026 alibaba/open-code-review Contributors
 
 import crypto from "crypto";
-import { IndexJobPayload, ReviewJobPayload, ThreadReplyJobPayload } from "@quality/shared";
+import {
+  defaultMetrics,
+  FeedbackSyncJobPayload,
+  IndexJobPayload,
+  NormalizedWebhookEvent,
+  ReviewJobPayload,
+  ThreadReplyJobPayload,
+} from "@quality/shared";
 import { JobDispatcher } from "./queue";
 import { ControlPlaneStore } from "./store";
 
@@ -13,6 +20,9 @@ export interface PullRequestHeadInfo {
   baseSha: string;
   headSha: string;
   defaultBranch: string;
+  title?: string;
+  body?: string;
+  headRepoFullName?: string;
 }
 
 export interface WebhookDeps {
@@ -146,15 +156,39 @@ export async function handleGitHubWebhook(
 
   if (eventName === "pull_request") {
     const action = String(payload.action || "");
+    const pr = payload.pull_request;
+    const repoId = String(payload.repository?.id || "");
+    const fullName = String(payload.repository?.full_name || "");
+
+    if (action === "closed" && pr) {
+      const repoRow = await deps.store.getRepositoryById(repoId);
+      if (repoRow && repoRow.enabled && deps.dispatcher.enqueueFeedbackSync) {
+        const [owner, repo] = fullName.split("/");
+        const fbJob: FeedbackSyncJobPayload = {
+          jobId: `fb-${repoRow.repo_id}-${pr.number}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+          tenantId: repoRow.tenant_id,
+          installationId: repoRow.installation_id,
+          repoId: repoRow.repo_id,
+          owner,
+          repo,
+          fullName,
+          prNumber: Number(pr.number),
+          merged: Boolean(pr.merged),
+          headSha: String(pr.head?.sha || ""),
+          settings: repoRow.settings || {},
+        };
+        await deps.dispatcher.enqueueFeedbackSync(fbJob);
+        return { status: 202, body: { ok: true, action: "feedback_sync", jobId: fbJob.jobId } };
+      }
+      return { status: 200, body: { ok: true, ignored: "closed_pr" } };
+    }
+
     if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) {
       return { status: 200, body: { ok: true, ignored: `action:${action}` } };
     }
-    const pr = payload.pull_request;
     if (!pr || (pr.draft && action !== "ready_for_review")) {
       return { status: 200, body: { ok: true, ignored: "draft" } };
     }
-    const repoId = String(payload.repository?.id || "");
-    const fullName = String(payload.repository?.full_name || "");
     const repoRow = await deps.store.getRepositoryById(repoId);
     if (!repoRow || !repoRow.enabled) {
       return { status: 200, body: { ok: true, ignored: "repo_disabled" } };
@@ -184,12 +218,16 @@ export async function handleGitHubWebhook(
       jobId,
       tenantId: repoRow.tenant_id,
       installationId: repoRow.installation_id,
+      vcsProvider: "github",
       repoId: repoRow.repo_id,
       owner,
       repo,
       fullName,
       defaultBranch: repoRow.default_branch,
       prNumber,
+      prTitle: typeof pr.title === "string" ? pr.title : undefined,
+      prBody: typeof pr.body === "string" ? pr.body : undefined,
+      headRepoFullName: typeof pr.head?.repo?.full_name === "string" ? pr.head.repo.full_name : undefined,
       baseRef: String(pr.base?.ref || repoRow.default_branch),
       baseSha: String(pr.base?.sha || ""),
       headSha,
@@ -198,6 +236,7 @@ export async function handleGitHubWebhook(
       settings: repoRow.settings || {},
     };
     await deps.dispatcher.enqueueReview(jobPayload, superseded);
+    defaultMetrics.inc("quality_webhooks_accepted_total", "Accepted webhook events", { provider: "github", event: "pull_request" });
     return { status: 202, body: { ok: true, jobId, superseded } };
   }
 
@@ -307,10 +346,12 @@ export async function handleGitHubWebhook(
       jobId: `thr-${repoRow.repo_id}-${pr.number}-${comment.id}`,
       tenantId: repoRow.tenant_id,
       installationId: repoRow.installation_id,
+      vcsProvider: "github",
       repoId: repoRow.repo_id,
       owner,
       repo,
       fullName,
+      headRepoFullName: typeof pr.head?.repo?.full_name === "string" ? pr.head.repo.full_name : undefined,
       prNumber: Number(pr.number),
       commentId: Number(comment.id),
       inReplyToId,
@@ -322,6 +363,7 @@ export async function handleGitHubWebhook(
       authorLogin: String(comment.user?.login || ""),
       authorAssociation: assoc,
       body: bodyText,
+      headRef: typeof pr.head?.ref === "string" ? pr.head.ref : undefined,
       headSha: String(pr.head?.sha || ""),
       settings: repoRow.settings || {},
     };
@@ -363,4 +405,94 @@ export async function handleGitHubWebhook(
   }
 
   return { status: 200, body: { ok: true, ignored: `event:${eventName}` } };
+}
+
+/**
+ * Shared webhook router for GitLab and Bitbucket normalized events.
+ */
+export async function handleNormalizedVCSWebhook(
+  ev: NormalizedWebhookEvent,
+  deps: Pick<WebhookDeps, "store" | "dispatcher">
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (ev.eventType === "ignored" || !ev.repoFullName) {
+    return { status: 200, body: { ok: true, ignored: true } };
+  }
+  if (ev.actorIsBot) {
+    return { status: 200, body: { ok: true, ignored: "bot_actor" } };
+  }
+  const repoRow =
+    (ev.repoExternalId ? await deps.store.getRepositoryById(ev.repoExternalId) : null) ||
+    (await deps.store.getRepositoryByFullName(ev.repoFullName));
+  if (!repoRow || !repoRow.enabled) {
+    return { status: 200, body: { ok: true, ignored: "repo_disabled" } };
+  }
+
+  const [owner, repo] = repoRow.full_name.split("/");
+
+  if (ev.eventType === "pull_request" && ev.prNumber) {
+    if (!["opened", "synchronize", "reopened"].includes(ev.action || "")) {
+      return { status: 200, body: { ok: true, ignored: `action:${ev.action}` } };
+    }
+    const tenant = await deps.store.getTenant(repoRow.tenant_id);
+    if (tenant && tenant.tokens_used_this_month >= tenant.monthly_token_limit) {
+      return { status: 200, body: { ok: true, ignored: "quota_exceeded" } };
+    }
+    const superseded = await deps.store.supersedeQueuedReviewJobs(repoRow.repo_id, ev.prNumber);
+    const jobId = `rev-${repoRow.repo_id}-${ev.prNumber}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    await deps.store.createReviewJob({
+      id: jobId,
+      repoId: repoRow.repo_id,
+      prNumber: ev.prNumber,
+      headSha: ev.headSha || "",
+    });
+    await deps.dispatcher.enqueueReview(
+      {
+        jobId,
+        tenantId: repoRow.tenant_id,
+        installationId: repoRow.installation_id,
+        vcsProvider: ev.provider,
+        repoId: repoRow.repo_id,
+        owner,
+        repo,
+        fullName: repoRow.full_name,
+        defaultBranch: repoRow.default_branch,
+        prNumber: ev.prNumber,
+        prTitle: ev.prTitle,
+        prBody: ev.prBody,
+        baseRef: ev.baseRef || repoRow.default_branch,
+        baseSha: ev.baseSha || "",
+        headSha: ev.headSha || "",
+        trigger: "pull_request",
+        triggeredBy: ev.actorLogin,
+        settings: repoRow.settings || {},
+      },
+      superseded
+    );
+    defaultMetrics.inc("quality_webhooks_accepted_total", "Accepted webhook events", { provider: ev.provider, event: "pull_request" });
+    return { status: 202, body: { ok: true, provider: ev.provider, jobId, superseded } };
+  }
+
+  if (ev.eventType === "push") {
+    const expectedRef = `refs/heads/${repoRow.default_branch}`;
+    if (ev.ref !== expectedRef || !ev.afterSha || /^0+$/.test(ev.afterSha)) {
+      return { status: 200, body: { ok: true, ignored: "non_default_or_deleted" } };
+    }
+    const jobId = `idx-${repoRow.repo_id}-${ev.afterSha.slice(0, 12)}-${Date.now()}`;
+    await deps.dispatcher.enqueueIndex({
+      jobId,
+      tenantId: repoRow.tenant_id,
+      installationId: repoRow.installation_id,
+      repoId: repoRow.repo_id,
+      owner,
+      repo,
+      fullName: repoRow.full_name,
+      defaultBranch: repoRow.default_branch,
+      beforeSha: ev.beforeSha,
+      afterSha: ev.afterSha,
+      mode: "incremental",
+    });
+    return { status: 202, body: { ok: true, provider: ev.provider, jobId } };
+  }
+
+  return { status: 200, body: { ok: true, ignored: ev.eventType } };
 }

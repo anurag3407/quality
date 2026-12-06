@@ -10,6 +10,7 @@ import path from "node:path";
 import { parseSourceFile } from "../src/ast-parser";
 import { CallerReference, GraphStore, IndexedChunkInput, SearchHit } from "../src/graph-store";
 import { indexRepository } from "../src/repo-indexer";
+import { parseSCIPIndexJSON } from "../src/scip-runner";
 import { buildIndexerApp } from "../src/server";
 import { ExtractedEdge, ExtractedNode } from "../src/ast-parser";
 
@@ -49,7 +50,7 @@ class InMemoryGraphStore implements GraphStore {
     this.lastSha.set(repoId, sha);
   }
 
-  async queryBlastRadius(repoId: string, paths: string[]) {
+  async queryBlastRadius(repoId: string, paths: string[], _orgId?: string) {
     const items = [];
     for (const p of paths) {
       const fileNodes = this.nodes.get(`${repoId}:${p}`) || [];
@@ -61,7 +62,9 @@ class InMemoryGraphStore implements GraphStore {
           const srcFile = key.slice(repoId.length + 1);
           if (srcFile === p) continue;
           for (const e of edgeList) {
-            if (e.targetSymbol === n.symbolName) {
+            const idMatch = e.targetSymbolId && n.symbolId && e.targetSymbolId === n.symbolId;
+            const nameMatch = !e.targetSymbolId && e.targetSymbol === n.symbolName;
+            if (idMatch || nameMatch) {
               callers.push(`${srcFile}:${e.lineNumber}`);
               dependents.add(srcFile);
             }
@@ -160,6 +163,34 @@ test("Tree-sitter AST parser extracts symbols and call edges across TS, Go, Pyth
   assert.ok(rust);
   assert.ok(rust.nodes.some((n) => n.symbolName === "Engine"));
   assert.ok(rust.nodes.some((n) => n.symbolName === "start_engine"));
+
+  // Receiver-type qualified symbol resolution avoids method-name collision
+  const typedCaller = await parseSourceFile(
+    "src/controller.ts",
+    `import { AuthService } from "./auth";\nexport function run(req: any) {\n  const svc: AuthService = new AuthService();\n  return svc.handle(req);\n}\n`
+  );
+  assert.ok(typedCaller);
+  const handleCall = typedCaller.edges.find((e) => e.targetSymbol === "handle");
+  assert.ok(handleCall);
+  assert.equal(handleCall.targetSymbolId, "src/auth#AuthService.handle");
+});
+
+test("parseSCIPIndexJSON resolves cross-file typed symbols and occurrences", () => {
+  const parsed = parseSCIPIndexJSON({
+    documents: [
+      {
+        relative_path: "pkg/auth.go",
+        symbols: [{ symbol: "scip-go gomod app/pkg/auth Verify().", display_name: "Verify" }],
+        occurrences: [{ range: [4, 5, 11], symbol: "scip-go gomod app/pkg/auth Verify().", symbol_roles: 1 }],
+      },
+      {
+        relative_path: "cmd/main.go",
+        occurrences: [{ range: [10, 2, 8], symbol: "scip-go gomod app/pkg/auth Verify().", symbol_roles: 0 }],
+      },
+    ],
+  });
+  assert.equal(parsed.get("pkg/auth.go")?.nodes[0].symbolId, "scip-go gomod app/pkg/auth Verify().");
+  assert.equal(parsed.get("cmd/main.go")?.edges[0].targetSymbolId, "scip-go gomod app/pkg/auth Verify().");
 });
 
 test("indexRepository performs full + incremental indexing and internal HTTP API serves blast radius & callers", async () => {
@@ -269,6 +300,10 @@ test("indexRepository performs full + incremental indexing and internal HTTP API
     });
     assert.equal(search.statusCode, 200);
     assert.ok(search.json().chunks.length >= 1);
+
+    const metricsRes = await app.inject({ method: "GET", url: "/metrics" });
+    assert.equal(metricsRes.statusCode, 200);
+    assert.ok(metricsRes.body.includes("quality_graph_queries_total"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -28,6 +28,14 @@ function sanitizeRepositoryForResponse(row: RepositoryRow) {
     byok.has_api_key = hasKey;
     settings.byok = byok;
   }
+  if (settings.issue_tracker && typeof settings.issue_tracker === "object") {
+    const tracker = { ...(settings.issue_tracker as Record<string, unknown>) };
+    const hasToken = Boolean(tracker.encrypted_token);
+    delete tracker.encrypted_token;
+    delete tracker.token;
+    tracker.has_token = hasToken;
+    settings.issue_tracker = tracker;
+  }
   return { ...row, settings };
 }
 
@@ -126,6 +134,12 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
     const body = (req.body || {}) as {
       enabled?: boolean;
       settings?: RepositorySettings & {
+        issue_tracker?: {
+          provider?: "linear" | "jira";
+          base_url?: string;
+          email?: string;
+          token?: string;
+        };
         byok?: {
           provider?: string;
           protocol?: string;
@@ -163,6 +177,19 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
           encrypted_api_key: encryptedApiKey,
         };
       }
+      if (body.settings.issue_tracker) {
+        const incomingTracker = body.settings.issue_tracker;
+        const prevTracker = existing.settings?.issue_tracker;
+        const encryptedToken = incomingTracker.token
+          ? encryptSecret(incomingTracker.token, deps.masterKey, `tenant:${claims.tenantId}`)
+          : prevTracker?.encrypted_token;
+        merged.issue_tracker = {
+          provider: incomingTracker.provider ?? prevTracker?.provider,
+          base_url: incomingTracker.base_url ?? prevTracker?.base_url,
+          email: incomingTracker.email ?? prevTracker?.email,
+          encrypted_token: encryptedToken,
+        };
+      }
       nextSettings = merged;
     }
 
@@ -171,6 +198,18 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
       settings: nextSettings,
     });
     if (!updated) return reply.code(404).send({ error: "Repository not found" });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "repository.updated",
+      resourceType: "repository",
+      resourceId: repoId,
+      metadata: {
+        enabled: body.enabled,
+        byok_updated: Boolean(body.settings?.byok?.apiKey),
+        merge_gate: body.settings?.merge_gate,
+      },
+    });
     return reply.send({ repository: sanitizeRepositoryForResponse(updated) });
   });
 
@@ -221,6 +260,14 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
       ruleText: body.rule_text.trim(),
       polarity: body.polarity === "negative" ? "negative" : "positive",
     });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "memory.created",
+      resourceType: "team_memory",
+      resourceId: created.id,
+      metadata: { repoId, polarity: created.polarity },
+    });
     return reply.code(201).send({ memory: created });
   });
 
@@ -236,6 +283,14 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
     };
     const updated = await deps.store.updateTeamMemory(memoryId, claims.tenantId, body);
     if (!updated) return reply.code(404).send({ error: "Memory not found" });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "memory.updated",
+      resourceType: "team_memory",
+      resourceId: memoryId,
+      metadata: { active: updated.active },
+    });
     return reply.send({ memory: updated });
   });
 
@@ -245,7 +300,33 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
     const { memoryId } = req.params as { memoryId: string };
     const deleted = await deps.store.deleteTeamMemory(memoryId, claims.tenantId);
     if (!deleted) return reply.code(404).send({ error: "Memory not found" });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "memory.deleted",
+      resourceType: "team_memory",
+      resourceId: memoryId,
+    });
     return reply.send({ ok: true });
+  });
+
+  app.get("/api/repos/:repoId/feedback", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    const { repoId } = req.params as { repoId: string };
+    const repo = await deps.store.getRepositoryById(repoId);
+    if (!repo || repo.tenant_id !== claims.tenantId) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    const feedback = await deps.store.listCommentFeedback(repoId, 50);
+    return reply.send({ feedback });
+  });
+
+  app.get("/api/audit", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    const events = await deps.store.listAuditEvents(claims.tenantId, 100);
+    return reply.send({ events });
   });
 
   app.post("/api/repos/:repoId/reindex", async (req, reply) => {

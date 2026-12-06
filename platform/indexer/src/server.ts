@@ -3,6 +3,7 @@
 
 import crypto from "crypto";
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { defaultMetrics } from "@quality/shared";
 import { GraphStore } from "./graph-store";
 
 export interface IndexerServerDeps {
@@ -24,6 +25,10 @@ export function buildIndexerApp(deps: IndexerServerDeps): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.get("/healthz", async () => ({ ok: true }));
+  app.get("/metrics", async (_req, reply) => {
+    reply.header("Content-Type", "text/plain; version=0.0.4");
+    return defaultMetrics.render();
+  });
 
   const guard = async (req: FastifyRequest, reply: FastifyReply) => {
     if (!checkBearer(req, deps.internalToken)) {
@@ -32,9 +37,10 @@ export function buildIndexerApp(deps: IndexerServerDeps): FastifyInstance {
   };
 
   app.post("/internal/graph/blast-radius", { preHandler: guard }, async (req, reply) => {
-    const body = (req.body || {}) as { repo_id?: string; paths?: string[] };
+    const body = (req.body || {}) as { repo_id?: string; org_id?: string; paths?: string[] };
     if (!body.repo_id) return reply.code(400).send({ error: "repo_id is required" });
-    const items = await deps.store.queryBlastRadius(body.repo_id, body.paths || []);
+    defaultMetrics.inc("quality_graph_queries_total", "Graph queries served", { endpoint: "blast_radius" });
+    const items = await deps.store.queryBlastRadius(body.repo_id, body.paths || [], body.org_id);
     return { items };
   });
 

@@ -3,33 +3,56 @@
 
 import crypto from "crypto";
 
-export const EMBEDDING_DIM = 384;
+export const EMBEDDING_DIM = 1536;
 
 /**
- * Computes a deterministic normalized 384-d token-hashed embedding locally.
- * When EMBEDDING_API_URL and EMBEDDING_API_KEY are configured, calls the remote
- * OpenAI-compatible embeddings endpoint and falls back locally on failure.
+ * Computes a normalized 1536-d embedding via Voyage Code, OpenAI, or Ollama
+ * when configured, falling back deterministically to a local multi-hash
+ * embedding so vector search works offline and in tests.
  */
 export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Promise<number[]> {
+  const provider = (process.env.EMBEDDING_PROVIDER || "").trim().toLowerCase();
   const apiUrl = (process.env.EMBEDDING_API_URL || "").trim();
   const apiKey = (process.env.EMBEDDING_API_KEY || "").trim();
-  if (apiUrl && apiKey) {
+
+  if (apiUrl && (apiKey || provider === "ollama")) {
     try {
-      const model = (process.env.EMBEDDING_MODEL || "text-embedding-3-small").trim();
-      const res = await fetch(apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({ input: text.slice(0, 8000), model, dimensions: dim }),
-        signal: AbortSignal.timeout(8000),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
-        const vec = data?.data?.[0]?.embedding;
-        if (Array.isArray(vec) && vec.length === dim) {
-          return normalizeVector(vec);
+      if (provider === "ollama") {
+        const model = (process.env.EMBEDDING_MODEL || "nomic-embed-text").trim();
+        const res = await fetch(apiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, prompt: text.slice(0, 8000) }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { embedding?: number[] };
+          if (Array.isArray(data.embedding) && data.embedding.length > 0) {
+            return fitVectorDim(data.embedding, dim);
+          }
+        }
+      } else {
+        const defaultModel = provider === "voyage" ? "voyage-code-3" : "text-embedding-3-small";
+        const model = (process.env.EMBEDDING_MODEL || defaultModel).trim();
+        const body: Record<string, unknown> =
+          provider === "voyage"
+            ? { input: [text.slice(0, 8000)], model, output_dimension: dim }
+            : { input: text.slice(0, 8000), model, dimensions: dim };
+        const res = await fetch(apiUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
+          const vec = data?.data?.[0]?.embedding;
+          if (Array.isArray(vec) && vec.length > 0) {
+            return fitVectorDim(vec, dim);
+          }
         }
       }
     } catch {
@@ -37,6 +60,15 @@ export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Prom
     }
   }
   return localHashEmbedding(text, dim);
+}
+
+function fitVectorDim(vec: number[], dim: number): number[] {
+  if (vec.length === dim) return normalizeVector(vec);
+  const out = new Array<number>(dim).fill(0);
+  for (let i = 0; i < Math.min(vec.length, dim); i++) {
+    out[i] = vec[i];
+  }
+  return normalizeVector(out);
 }
 
 export function localHashEmbedding(text: string, dim = EMBEDDING_DIM): number[] {
@@ -51,10 +83,11 @@ export function localHashEmbedding(text: string, dim = EMBEDDING_DIM): number[] 
   }
   for (const token of tokens) {
     const digest = crypto.createHash("sha256").update(token).digest();
-    const bucket = digest.readUInt32BE(0) % dim;
-    const sign = (digest[4] & 1) === 0 ? 1 : -1;
-    vec[bucket] += sign;
-    // Character trigram hashing boosts partial symbol matching.
+    const bucket1 = digest.readUInt32BE(0) % dim;
+    const bucket2 = digest.readUInt32BE(4) % dim;
+    vec[bucket1] += (digest[8] & 1) === 0 ? 1 : -1;
+    vec[bucket2] += 0.5 * ((digest[9] & 1) === 0 ? 1 : -1);
+
     if (token.length >= 4) {
       for (let i = 0; i <= token.length - 3; i++) {
         const tri = token.slice(i, i + 3);

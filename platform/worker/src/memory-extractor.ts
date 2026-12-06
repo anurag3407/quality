@@ -7,7 +7,7 @@ import { Pool } from "pg";
 import { generateEmbedding, toPgVectorLiteral } from "@quality/shared";
 import { SimpleLLMClient } from "./llm-helper";
 
-export type ThreadIntent = "learn" | "fix" | "feedback_memory" | "question";
+export type ThreadIntent = "learn" | "commit_fix" | "generate_tests" | "fix" | "feedback_memory" | "question";
 
 export interface ExtractedTeamMemory {
   id: string;
@@ -52,6 +52,8 @@ export class PostgresMemoryStore implements MemoryStore {
 export function classifyThreadIntent(body: string): ThreadIntent {
   const trimmed = body.trim();
   if (/@quality\s+learn\s*:/i.test(trimmed)) return "learn";
+  if (/@quality\s+commit\s+fix\b/i.test(trimmed)) return "commit_fix";
+  if (/@quality\s+generate\s+tests?\b/i.test(trimmed)) return "generate_tests";
   if (/@quality\s+fix\b/i.test(trimmed)) return "fix";
   if (
     /\b(false\s+positive|not\s+an\s+issue|we\s+handle\s+this|handled\s+(?:at|by|in)|ignore\s+this|intentional|by\s+design|won['’]?t\s+fix|suppress\s+this)\b/i.test(

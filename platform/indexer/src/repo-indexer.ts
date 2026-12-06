@@ -9,6 +9,7 @@ import { promisify } from "util";
 import { generateEmbedding, IndexJobPayload } from "@quality/shared";
 import { detectLanguage, parseSourceFile } from "./ast-parser";
 import { GraphStore, IndexedChunkInput } from "./graph-store";
+import { loadOptionalSCIPIndex } from "./scip-runner";
 
 const execFileAsync = promisify(execFile);
 
@@ -47,7 +48,14 @@ async function walkSourceFiles(dir: string, relBase = ""): Promise<string[]> {
   return results;
 }
 
-async function indexSingleFile(store: GraphStore, repoId: string, repoDir: string, relPath: string): Promise<boolean> {
+async function indexSingleFile(
+  store: GraphStore,
+  repoId: string,
+  orgId: string,
+  repoDir: string,
+  relPath: string,
+  scipOverlay: Map<string, { nodes: import("./ast-parser").ExtractedNode[]; edges: import("./ast-parser").ExtractedEdge[] }> | null
+): Promise<boolean> {
   const fullPath = path.join(repoDir, relPath);
   const stat = await fs.stat(fullPath).catch(() => null);
   if (!stat || !stat.isFile() || stat.size > 512 * 1024) return false;
@@ -55,13 +63,17 @@ async function indexSingleFile(store: GraphStore, repoId: string, repoDir: strin
   const parsed = await parseSourceFile(relPath, source);
   if (!parsed) return false;
 
+  const scipFile = scipOverlay?.get(relPath);
+  const nodes = scipFile && scipFile.nodes.length > 0 ? [...scipFile.nodes, ...parsed.nodes] : parsed.nodes;
+  const edges = scipFile && scipFile.edges.length > 0 ? [...scipFile.edges, ...parsed.edges] : parsed.edges;
+
   const chunks: IndexedChunkInput[] = await Promise.all(
     parsed.chunks.map(async (c) => ({
       ...c,
       embedding: await generateEmbedding(`${relPath} ${c.symbolName}\n${c.content}`),
     }))
   );
-  await store.replaceFileIndex(repoId, relPath, parsed.nodes, parsed.edges, chunks);
+  await store.replaceFileIndex(repoId, relPath, nodes, edges, chunks, orgId);
   return true;
 }
 
@@ -94,6 +106,7 @@ export async function indexRepository(
       { timeout: 15_000 }
     );
     const headSha = headShaOut.stdout.trim();
+    const scipOverlay = await loadOptionalSCIPIndex(repoDir);
 
     let indexedFiles = 0;
     let deletedFiles = 0;
@@ -129,12 +142,12 @@ export async function indexRepository(
               await deps.store.deleteFileIndex(payload.repoId, oldP);
               deletedFiles++;
             }
-            if (newP && (await indexSingleFile(deps.store, payload.repoId, repoDir, newP))) {
+            if (newP && (await indexSingleFile(deps.store, payload.repoId, payload.tenantId, repoDir, newP, scipOverlay))) {
               indexedFiles++;
             }
           } else {
             const p = parts[1];
-            if (p && (await indexSingleFile(deps.store, payload.repoId, repoDir, p))) {
+            if (p && (await indexSingleFile(deps.store, payload.repoId, payload.tenantId, repoDir, p, scipOverlay))) {
               indexedFiles++;
             }
           }
@@ -146,7 +159,7 @@ export async function indexRepository(
 
     const files = await walkSourceFiles(repoDir);
     for (const file of files) {
-      if (await indexSingleFile(deps.store, payload.repoId, repoDir, file)) {
+      if (await indexSingleFile(deps.store, payload.repoId, payload.tenantId, repoDir, file, scipOverlay)) {
         indexedFiles++;
       }
     }

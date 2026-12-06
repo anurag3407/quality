@@ -8,12 +8,15 @@ import { Pool } from "pg";
 import {
   BYOKCredentials,
   decryptSecret,
+  defaultMetrics,
   ReviewJobPayload,
   RepositorySettings,
 } from "@quality/shared";
+import { completeCheckRun, ReviewCommentSummary, startCheckRun } from "./check-run";
 import { buildAndWriteContextFile } from "./context-builder";
 import { prepareEphemeralWorkspace, EphemeralWorkspace } from "./git-checkout";
 import { createOctokitAdapter, mintInstallationToken, PosterGitHubClient } from "./github-auth";
+import { fetchIssueTrackerContext, writeBackgroundFileIfAny } from "./issue-tracker";
 import { postReviewCommentsPoster, resolvePRCheckpoint } from "./checkpoint";
 import { runQualityBinary, QualityRunResult } from "./quality-runner";
 import { runDeterministicSAST } from "./sast";
@@ -183,8 +186,19 @@ export async function processReviewJob(
     }
 
     const sastFindings = payload.settings.sast_enabled !== false
-      ? await (deps.runSAST || runDeterministicSAST)(workspace.repoDir, workspace.changedFiles)
+      ? await (deps.runSAST || runDeterministicSAST)(workspace.repoDir, workspace.changedFiles, {
+          enabledLinters: payload.settings.linters,
+        })
       : [];
+
+    const checkRunId = await startCheckRun(github, {
+      owner: payload.owner,
+      repo: payload.repo,
+      headSha: workspace.headSha,
+    });
+
+    const ticketBg = await fetchIssueTrackerContext(payload, deps.masterKey).catch(() => "");
+    const backgroundFilePath = await writeBackgroundFileIfAny(workspace.jobDir, ticketBg);
 
     await buildAndWriteContextFile({
       repoId: payload.repoId,
@@ -214,6 +228,7 @@ export async function processReviewJob(
       graphToken: deps.indexerToken,
       repoId: payload.repoId,
       ruleFilePath,
+      backgroundFilePath,
     });
 
     await postReviewCommentsPoster({
@@ -247,13 +262,32 @@ export async function processReviewJob(
     const commentsPosted = Number(outputs.comments_inline || 0);
     const summaryUrl = outputs.summary_comment_url || "";
     const checkpointAfter = outputs.checkpoint_after || "";
+    const parsedComments = (runResult.rawJson?.comments || []) as ReviewCommentSummary[];
+
+    await completeCheckRun(github, {
+      owner: payload.owner,
+      repo: payload.repo,
+      checkRunId,
+      comments: parsedComments,
+      sastFindings,
+      mergeGate: payload.settings.merge_gate,
+      summaryUrl,
+      failed: runResult.exitCode !== 0,
+    });
+
+    defaultMetrics.inc("quality_reviews_total", "Total PR reviews processed", {
+      status: runResult.exitCode === 0 ? "completed" : "failed",
+    });
+    if (tokensUsed > 0) {
+      defaultMetrics.inc("quality_review_tokens_total", "Total LLM tokens consumed by PR reviews", {}, tokensUsed);
+    }
 
     if (deps.pool) {
       await deps.pool.query(
         `UPDATE review_jobs
-         SET status = $2, tokens_used = $3, comments_posted = $4, summary_url = $5, finished_at = NOW()
+         SET status = $2, tokens_used = $3, comments_posted = $4, summary_url = $5, check_run_id = $6, finished_at = NOW()
          WHERE id = $1`,
-        [payload.jobId, runResult.exitCode === 0 ? "completed" : "failed", tokensUsed, commentsPosted, summaryUrl]
+        [payload.jobId, runResult.exitCode === 0 ? "completed" : "failed", tokensUsed, commentsPosted, summaryUrl, checkRunId]
       );
       if (tokensUsed > 0) {
         await deps.pool.query(

@@ -30,6 +30,7 @@ export type PosterGitHubClient = {
       Octokit["rest"]["pulls"],
       "get" | "listFiles" | "listReviewComments" | "listReviews" | "createReview" | "createReplyForReviewComment"
     >;
+    checks?: Pick<Octokit["rest"]["checks"], "create" | "update">;
     users: {
       getAuthenticated: () => Promise<{ data: { login: string } }>;
     };
@@ -50,6 +51,7 @@ export function createOctokitAdapter(token: string, appSlug = "quality"): { octo
     rest: {
       issues: octokit.rest.issues,
       pulls: octokit.rest.pulls,
+      checks: octokit.rest.checks,
       users: {
         getAuthenticated: async () => {
           try {

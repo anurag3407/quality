@@ -5,3 +5,5 @@ export * from "./crypto";
 export * from "./types";
 export * from "./embeddings";
 export * from "./db";
+export * from "./metrics";
+export * from "./vcs";

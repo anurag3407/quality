@@ -5,13 +5,14 @@ import path from "path";
 import Parser from "web-tree-sitter";
 
 type SyntaxNode = Parser.SyntaxNode;
-type Language = Parser.Language;
 
 export type SupportedLanguage = "typescript" | "tsx" | "javascript" | "go" | "python" | "java" | "rust";
 
 export interface ExtractedNode {
+  symbolId: string;
   symbolName: string;
   symbolKind: string;
+  packageName?: string;
   signature: string;
   startLine: number;
   endLine: number;
@@ -20,7 +21,9 @@ export interface ExtractedNode {
 
 export interface ExtractedEdge {
   sourceSymbol: string;
+  sourceSymbolId?: string;
   targetSymbol: string;
+  targetSymbolId?: string;
   edgeKind: "imports" | "calls" | "type_ref";
   lineNumber: number;
 }
@@ -34,6 +37,7 @@ export interface ExtractedChunk {
 
 export interface ParsedFileGraph {
   language: SupportedLanguage;
+  packageName: string;
   nodes: ExtractedNode[];
   edges: ExtractedEdge[];
   chunks: ExtractedChunk[];
@@ -70,9 +74,9 @@ export function detectLanguage(filePath: string): SupportedLanguage | null {
 }
 
 let parserInitialized = false;
-const loadedLanguages = new Map<SupportedLanguage, Language>();
+const loadedLanguages = new Map<SupportedLanguage, Parser.Language>();
 
-async function ensureLanguage(lang: SupportedLanguage): Promise<Language> {
+async function ensureLanguage(lang: SupportedLanguage): Promise<Parser.Language> {
   if (!parserInitialized) {
     await Parser.init();
     parserInitialized = true;
@@ -88,30 +92,30 @@ async function ensureLanguage(lang: SupportedLanguage): Promise<Language> {
 }
 
 const SYMBOL_NODE_TYPES = new Set([
-  // TS / JS
   "function_declaration",
   "method_definition",
   "class_declaration",
   "interface_declaration",
   "type_alias_declaration",
   "arrow_function",
-  // Go
-  "function_declaration",
   "method_declaration",
   "type_spec",
-  // Python
   "function_definition",
   "class_definition",
-  // Java
-  "class_declaration",
-  "interface_declaration",
-  "method_declaration",
-  // Rust
   "function_item",
   "struct_item",
   "enum_item",
   "trait_item",
   "impl_item",
+]);
+
+const CONTAINER_NODE_TYPES = new Set([
+  "class_declaration",
+  "class_definition",
+  "interface_declaration",
+  "trait_item",
+  "impl_item",
+  "struct_item",
 ]);
 
 const IMPORT_NODE_TYPES = new Set([
@@ -122,11 +126,7 @@ const IMPORT_NODE_TYPES = new Set([
   "use_declaration",
 ]);
 
-const CALL_NODE_TYPES = new Set([
-  "call_expression",
-  "call",
-  "method_invocation",
-]);
+const CALL_NODE_TYPES = new Set(["call_expression", "call", "method_invocation"]);
 
 function extractSymbolName(node: SyntaxNode): string {
   const nameNode =
@@ -141,7 +141,6 @@ function extractSymbolName(node: SyntaxNode): string {
     if (idChild) return idChild.text;
     return nameNode.text.split(/[\s(<{]/)[0] || "";
   }
-  // Exported const arrow function: variable_declarator > arrow_function
   if (node.type === "arrow_function" && node.parent?.type === "variable_declarator") {
     return node.parent.childForFieldName("name")?.text || "";
   }
@@ -176,30 +175,80 @@ function classifySymbolKind(node: SyntaxNode): string {
 }
 
 function isNodeExported(node: SyntaxNode, symbolName: string, lang: SupportedLanguage): boolean {
-  if (lang === "go") {
-    return /^[A-Z]/.test(symbolName);
-  }
-  if (lang === "python") {
-    return !symbolName.startsWith("_");
-  }
+  if (lang === "go") return /^[A-Z]/.test(symbolName);
+  if (lang === "python") return !symbolName.startsWith("_");
   let cur: SyntaxNode | null = node;
   while (cur) {
-    if (cur.type === "export_statement" || cur.type === "visibility_modifier") {
-      return true;
-    }
-    if (cur.text && /^(export|pub|public)\b/.test(cur.text)) {
-      return true;
-    }
+    if (cur.type === "export_statement" || cur.type === "visibility_modifier") return true;
+    if (cur.text && /^(export|pub|public)\b/.test(cur.text)) return true;
     cur = cur.parent;
   }
   return false;
 }
 
-function extractCallTarget(node: SyntaxNode): string {
+function stripScriptExt(p: string): string {
+  return p.replace(/\.(m?ts|tsx|m?js|jsx|cts|cjs)$/i, "");
+}
+
+function resolveRelativeImport(fromFile: string, specifier: string): string {
+  if (!specifier.startsWith(".")) return specifier;
+  const dir = path.posix.dirname(fromFile);
+  const resolved = path.posix.normalize(path.posix.join(dir, specifier));
+  return stripScriptExt(resolved);
+}
+
+function parseImportBindings(
+  text: string,
+  fromFile: string,
+  importMap: Map<string, { targetModule: string; targetSymbol: string }>
+): void {
+  // ES / TS: import { a, b as c } from './mod'
+  const namedMatch = text.match(/import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/);
+  if (namedMatch) {
+    const mod = resolveRelativeImport(fromFile, namedMatch[2]);
+    for (const part of namedMatch[1].split(",")) {
+      const [orig, alias] = part.trim().split(/\s+as\s+/);
+      if (orig) {
+        importMap.set((alias || orig).trim(), { targetModule: mod, targetSymbol: orig.trim() });
+      }
+    }
+    return;
+  }
+  // ES / TS default or namespace: import Foo from './mod' / import * as ns from './mod'
+  const defMatch = text.match(/import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/);
+  if (defMatch) {
+    const mod = resolveRelativeImport(fromFile, defMatch[2]);
+    importMap.set(defMatch[1], { targetModule: mod, targetSymbol: "*" });
+    return;
+  }
+  // Python: from pkg.mod import fn1, fn2
+  const pyMatch = text.match(/from\s+([\w.]+)\s+import\s+(.+)/);
+  if (pyMatch) {
+    const mod = pyMatch[1].replace(/\./g, "/");
+    for (const part of pyMatch[2].split(",")) {
+      const [orig, alias] = part.trim().split(/\s+as\s+/);
+      if (orig) {
+        importMap.set((alias || orig).trim(), { targetModule: mod, targetSymbol: orig.trim() });
+      }
+    }
+  }
+}
+
+function collectLocalVarTypes(source: string, varTypes: Map<string, string>): void {
+  // Lightweight receiver type bindings: `const svc: AuthService = ...`, `svc := NewAuthService()`, `svc = AuthService()`
+  for (const m of source.matchAll(/\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)/g)) {
+    varTypes.set(m[1], m[2]);
+  }
+  for (const m of source.matchAll(/\b([A-Za-z_]\w*)\s*(?::=|=)\s*(?:new\s+)?([A-Z][A-Za-z0-9_]*)\s*[({]/g)) {
+    varTypes.set(m[1], m[2]);
+  }
+}
+
+function extractCallDetails(node: SyntaxNode): { receiver: string; target: string } {
   const fnNode = node.childForFieldName("function") || node.childForFieldName("name") || node.firstChild;
-  if (!fnNode) return "";
+  if (!fnNode) return { receiver: "", target: "" };
   if (fnNode.type === "identifier" || fnNode.type === "field_identifier" || fnNode.type === "property_identifier") {
-    return fnNode.text;
+    return { receiver: "", target: fnNode.text };
   }
   if (
     fnNode.type === "member_expression" ||
@@ -207,15 +256,31 @@ function extractCallTarget(node: SyntaxNode): string {
     fnNode.type === "attribute" ||
     fnNode.type === "scoped_identifier"
   ) {
+    const obj =
+      fnNode.childForFieldName("object") ||
+      fnNode.childForFieldName("operand") ||
+      fnNode.firstChild;
     const prop =
       fnNode.childForFieldName("property") ||
       fnNode.childForFieldName("field") ||
       fnNode.childForFieldName("attribute") ||
       fnNode.childForFieldName("name") ||
       fnNode.lastChild;
-    return prop ? prop.text : fnNode.text;
+    return {
+      receiver: obj ? obj.text : "",
+      target: prop ? prop.text : fnNode.text,
+    };
   }
-  return fnNode.text.split("(")[0].trim();
+  return { receiver: "", target: fnNode.text.split("(")[0].trim() };
+}
+
+function inferPackageName(filePath: string, source: string, lang: SupportedLanguage): string {
+  if (lang === "go") {
+    const m = source.match(/^\s*package\s+([A-Za-z_]\w*)/m);
+    if (m) return `${path.posix.dirname(filePath)}#${m[1]}`;
+  }
+  const dir = path.posix.dirname(filePath);
+  return dir === "." ? "root" : dir;
 }
 
 export async function parseSourceFile(filePath: string, source: string): Promise<ParsedFileGraph | null> {
@@ -228,6 +293,15 @@ export async function parseSourceFile(filePath: string, source: string): Promise
   const tree = parser.parse(source);
   if (!tree) return null;
 
+  const packageName = inferPackageName(filePath, source, language);
+  const moduleId =
+    language === "typescript" || language === "tsx" || language === "javascript"
+      ? stripScriptExt(filePath)
+      : filePath;
+  const importMap = new Map<string, { targetModule: string; targetSymbol: string }>();
+  const varTypes = new Map<string, string>();
+  collectLocalVarTypes(source, varTypes);
+
   const nodes: ExtractedNode[] = [];
   const edges: ExtractedEdge[] = [];
   const chunks: ExtractedChunk[] = [];
@@ -235,9 +309,37 @@ export async function parseSourceFile(filePath: string, source: string): Promise
 
   const seenNodes = new Set<string>();
   const seenEdges = new Set<string>();
+  const localSymbols = new Map<string, string>();
 
-  function walk(node: SyntaxNode, enclosingSymbol: string): void {
+  function buildTargetSymbolId(receiver: string, target: string, container: string): string | undefined {
+    if (receiver === "this" || receiver === "self") {
+      return container ? `${moduleId}#${container}.${target}` : undefined;
+    }
+    const recvType = receiver ? varTypes.get(receiver) : undefined;
+    if (recvType) {
+      const imp = importMap.get(recvType);
+      if (imp) {
+        return `${imp.targetModule}#${recvType}.${target}`;
+      }
+      return `${moduleId}#${recvType}.${target}`;
+    }
+    if (receiver && importMap.has(receiver)) {
+      const imp = importMap.get(receiver)!;
+      return imp.targetSymbol === "*" ? `${imp.targetModule}#${target}` : `${imp.targetModule}#${imp.targetSymbol}.${target}`;
+    }
+    if (!receiver && importMap.has(target)) {
+      const imp = importMap.get(target)!;
+      return `${imp.targetModule}#${imp.targetSymbol}`;
+    }
+    if (!receiver && localSymbols.has(target)) {
+      return localSymbols.get(target);
+    }
+    return undefined;
+  }
+
+  function walk(node: SyntaxNode, enclosingSymbol: string, containerClass: string): void {
     let nextEnclosing = enclosingSymbol;
+    let nextContainer = containerClass;
 
     if (SYMBOL_NODE_TYPES.has(node.type)) {
       const symbolName = extractSymbolName(node);
@@ -245,13 +347,21 @@ export async function parseSourceFile(filePath: string, source: string): Promise
         const symbolKind = classifySymbolKind(node);
         const startLine = node.startPosition.row + 1;
         const endLine = node.endPosition.row + 1;
+        const qualifiedName =
+          containerClass && (symbolKind === "method" || symbolKind === "function")
+            ? `${containerClass}.${symbolName}`
+            : symbolName;
+        const symbolId = `${moduleId}#${qualifiedName}`;
         const key = `${symbolName}:${symbolKind}:${startLine}`;
         if (!seenNodes.has(key)) {
           seenNodes.add(key);
+          localSymbols.set(symbolName, symbolId);
           const sigLine = (lines[startLine - 1] || "").trim().slice(0, 200);
           nodes.push({
+            symbolId,
             symbolName,
             symbolKind,
+            packageName,
             signature: sigLine,
             startLine,
             endLine,
@@ -259,49 +369,65 @@ export async function parseSourceFile(filePath: string, source: string): Promise
           });
           const chunkText = lines.slice(startLine - 1, Math.min(endLine, startLine + 80)).join("\n");
           if (chunkText.trim()) {
-            chunks.push({ symbolName, startLine, endLine, content: chunkText });
+            chunks.push({ symbolName: qualifiedName, startLine, endLine, content: chunkText });
           }
         }
-        nextEnclosing = symbolName;
+        nextEnclosing = qualifiedName;
+        if (CONTAINER_NODE_TYPES.has(node.type)) {
+          nextContainer = symbolName;
+        }
       }
     } else if (IMPORT_NODE_TYPES.has(node.type)) {
-      const target = node.text.trim().replace(/\s+/g, " ").slice(0, 160);
+      const target = node.text.trim().replace(/\s+/g, " ").slice(0, 200);
+      parseImportBindings(target, filePath, importMap);
       const lineNumber = node.startPosition.row + 1;
       const key = `imports:${target}:${lineNumber}`;
       if (target && !seenEdges.has(key)) {
         seenEdges.add(key);
         edges.push({
           sourceSymbol: enclosingSymbol || "<module>",
+          sourceSymbolId: enclosingSymbol ? `${filePath}#${enclosingSymbol}` : `${filePath}#<module>`,
           targetSymbol: target,
           edgeKind: "imports",
           lineNumber,
         });
       }
     } else if (CALL_NODE_TYPES.has(node.type)) {
-      const target = extractCallTarget(node);
+      const { receiver, target } = extractCallDetails(node);
       const lineNumber = node.startPosition.row + 1;
       if (target && target.length <= 100 && !/^(if|for|while|switch|return|require)$/.test(target)) {
-        const key = `calls:${enclosingSymbol}:${target}:${lineNumber}`;
+        const targetSymbolId = buildTargetSymbolId(receiver, target, containerClass);
+        const key = `calls:${enclosingSymbol}:${targetSymbolId || target}:${lineNumber}`;
         if (!seenEdges.has(key)) {
           seenEdges.add(key);
           edges.push({
             sourceSymbol: enclosingSymbol || "<module>",
+            sourceSymbolId: enclosingSymbol ? `${filePath}#${enclosingSymbol}` : `${filePath}#<module>`,
             targetSymbol: target,
+            targetSymbolId,
             edgeKind: "calls",
             lineNumber,
           });
         }
       }
-    } else if (node.type === "type_identifier" && node.parent?.type !== "type_spec" && node.parent?.type !== "interface_declaration") {
+    } else if (
+      node.type === "type_identifier" &&
+      node.parent?.type !== "type_spec" &&
+      node.parent?.type !== "interface_declaration"
+    ) {
       const target = node.text.trim();
       const lineNumber = node.startPosition.row + 1;
       if (target && !/^(string|number|boolean|void|any|int|int64|error|bool)$/.test(target)) {
+        const imp = importMap.get(target);
+        const targetSymbolId = imp ? `${imp.targetModule}#${imp.targetSymbol}` : localSymbols.get(target);
         const key = `type_ref:${enclosingSymbol}:${target}:${lineNumber}`;
         if (!seenEdges.has(key)) {
           seenEdges.add(key);
           edges.push({
             sourceSymbol: enclosingSymbol || "<module>",
+            sourceSymbolId: enclosingSymbol ? `${filePath}#${enclosingSymbol}` : `${filePath}#<module>`,
             targetSymbol: target,
+            targetSymbolId,
             edgeKind: "type_ref",
             lineNumber,
           });
@@ -311,13 +437,12 @@ export async function parseSourceFile(filePath: string, source: string): Promise
 
     for (let i = 0; i < node.namedChildCount; i++) {
       const child = node.namedChild(i);
-      if (child) walk(child, nextEnclosing);
+      if (child) walk(child, nextEnclosing, nextContainer);
     }
   }
 
-  walk(tree.rootNode, "");
+  walk(tree.rootNode, "", "");
 
-  // Ensure files with no top-level symbol nodes still get indexed as a module chunk.
   if (chunks.length === 0 && source.trim().length > 0) {
     chunks.push({
       symbolName: path.basename(filePath),
@@ -330,5 +455,5 @@ export async function parseSourceFile(filePath: string, source: string): Promise
   tree.delete();
   parser.delete();
 
-  return { language, nodes, edges, chunks };
+  return { language, packageName, nodes, edges, chunks };
 }

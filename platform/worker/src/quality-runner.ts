@@ -24,6 +24,7 @@ export interface QualityRunOptions {
   graphToken?: string;
   repoId?: string;
   ruleFilePath?: string;
+  backgroundFilePath?: string;
   processTimeoutMs?: number;
 }
 
@@ -83,6 +84,9 @@ export async function runQualityBinary(opts: QualityRunOptions): Promise<Quality
   }
   if (opts.ruleFilePath) {
     args.push("--rule", opts.ruleFilePath);
+  }
+  if (opts.backgroundFilePath) {
+    args.push("--background-file", opts.backgroundFilePath);
   }
 
   const env: NodeJS.ProcessEnv = {

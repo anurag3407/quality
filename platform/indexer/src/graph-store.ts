@@ -13,6 +13,7 @@ export interface CallerReference {
   source_file: string;
   source_symbol: string;
   target_symbol: string;
+  target_symbol_id?: string | null;
   edge_kind: string;
   line_number: number;
 }
@@ -32,11 +33,12 @@ export interface GraphStore {
     filePath: string,
     nodes: ExtractedNode[],
     edges: ExtractedEdge[],
-    chunks: IndexedChunkInput[]
+    chunks: IndexedChunkInput[],
+    orgId?: string
   ): Promise<void>;
   deleteFileIndex(repoId: string, filePath: string): Promise<void>;
   updateLastIndexedSha(repoId: string, sha: string): Promise<void>;
-  queryBlastRadius(repoId: string, paths: string[]): Promise<BlastRadiusItem[]>;
+  queryBlastRadius(repoId: string, paths: string[], orgId?: string): Promise<BlastRadiusItem[]>;
   queryCallers(repoId: string, symbol: string, path?: string): Promise<CallerReference[]>;
   semanticSearch(repoId: string, query: string, topK?: number): Promise<SearchHit[]>;
 }
@@ -49,7 +51,8 @@ export class PostgresGraphStore implements GraphStore {
     filePath: string,
     nodes: ExtractedNode[],
     edges: ExtractedEdge[],
-    chunks: IndexedChunkInput[]
+    chunks: IndexedChunkInput[],
+    orgId?: string
   ): Promise<void> {
     const client = await this.pool.connect();
     try {
@@ -60,19 +63,40 @@ export class PostgresGraphStore implements GraphStore {
 
       for (const n of nodes) {
         await client.query(
-          `INSERT INTO repo_graph_nodes (repo_id, file_path, symbol_name, symbol_kind, signature, start_line, end_line, exported)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO repo_graph_nodes (repo_id, org_id, file_path, symbol_id, symbol_name, symbol_kind, package_name, signature, start_line, end_line, exported)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            ON CONFLICT (repo_id, file_path, symbol_name, symbol_kind, start_line) DO UPDATE
-           SET signature = EXCLUDED.signature, end_line = EXCLUDED.end_line, exported = EXCLUDED.exported`,
-          [repoId, filePath, n.symbolName, n.symbolKind, n.signature, n.startLine, n.endLine, n.exported]
+           SET symbol_id = EXCLUDED.symbol_id, package_name = EXCLUDED.package_name, signature = EXCLUDED.signature, end_line = EXCLUDED.end_line, exported = EXCLUDED.exported`,
+          [
+            repoId,
+            orgId || null,
+            filePath,
+            n.symbolId || null,
+            n.symbolName,
+            n.symbolKind,
+            n.packageName || null,
+            n.signature,
+            n.startLine,
+            n.endLine,
+            n.exported,
+          ]
         );
       }
 
       for (const e of edges) {
         await client.query(
-          `INSERT INTO repo_graph_edges (repo_id, source_file, source_symbol, target_symbol, edge_kind, line_number)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [repoId, filePath, e.sourceSymbol, e.targetSymbol, e.edgeKind, e.lineNumber]
+          `INSERT INTO repo_graph_edges (repo_id, source_file, source_symbol, source_symbol_id, target_symbol, target_symbol_id, edge_kind, line_number)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            repoId,
+            filePath,
+            e.sourceSymbol,
+            e.sourceSymbolId || null,
+            e.targetSymbol,
+            e.targetSymbolId || null,
+            e.edgeKind,
+            e.lineNumber,
+          ]
         );
       }
 
@@ -108,62 +132,149 @@ export class PostgresGraphStore implements GraphStore {
     ]);
   }
 
-  async queryBlastRadius(repoId: string, paths: string[]): Promise<BlastRadiusItem[]> {
+  async queryBlastRadius(repoId: string, paths: string[], orgId?: string): Promise<BlastRadiusItem[]> {
     if (paths.length === 0) return [];
-    const symbolsRes = await this.pool.query<{ file_path: string; symbol_name: string; symbol_kind: string }>(
-      `SELECT file_path, symbol_name, symbol_kind
+    const symbolsRes = await this.pool.query<{
+      file_path: string;
+      symbol_id: string | null;
+      symbol_name: string;
+      symbol_kind: string;
+    }>(
+      `SELECT file_path, symbol_id, symbol_name, symbol_kind
        FROM repo_graph_nodes
        WHERE repo_id = $1 AND file_path = ANY($2::text[])`,
       [repoId, paths]
     );
+
     const items: BlastRadiusItem[] = [];
     for (const sym of symbolsRes.rows) {
-      const callersRes = await this.pool.query<{ source_file: string; source_symbol: string; line_number: number }>(
-        `SELECT DISTINCT source_file, source_symbol, line_number
-         FROM repo_graph_edges
-         WHERE repo_id = $1 AND target_symbol = $2 AND source_file <> $3
-         LIMIT 25`,
-        [repoId, sym.symbol_name, sym.file_path]
+      // Multi-hop transitive caller traversal up to depth 3, matching qualified symbol_id when available.
+      const callersRes = await this.pool.query<{
+        source_file: string;
+        source_symbol: string;
+        line_number: number;
+        depth: number;
+      }>(
+        `WITH RECURSIVE caller_tree AS (
+           SELECT e.source_file, e.source_symbol, e.source_symbol_id, e.line_number, 1 AS depth
+           FROM repo_graph_edges e
+           WHERE e.repo_id = $1
+             AND e.source_file <> $4
+             AND (
+               ($2::text IS NOT NULL AND e.target_symbol_id = $2)
+               OR (e.target_symbol_id IS NULL AND e.target_symbol = $3)
+               OR ($2::text IS NOT NULL AND e.target_symbol_id LIKE '%' || '#' || $3)
+             )
+           UNION
+           SELECT e2.source_file, e2.source_symbol, e2.source_symbol_id, e2.line_number, ct.depth + 1
+           FROM repo_graph_edges e2
+           JOIN caller_tree ct
+             ON e2.repo_id = $1
+             AND ct.depth < 3
+             AND ct.source_symbol <> ''
+             AND ct.source_symbol <> '<module>'
+             AND (
+               (ct.source_symbol_id IS NOT NULL AND e2.target_symbol_id = ct.source_symbol_id)
+               OR (e2.target_symbol_id IS NULL AND e2.target_symbol = ct.source_symbol)
+             )
+         )
+         SELECT DISTINCT source_file, source_symbol, line_number, MIN(depth) AS depth
+         FROM caller_tree
+         GROUP BY source_file, source_symbol, line_number
+         ORDER BY depth ASC, source_file ASC
+         LIMIT 35`,
+        [repoId, sym.symbol_id, sym.symbol_name, sym.file_path]
       );
-      if (callersRes.rows.length === 0) continue;
-      const callers = callersRes.rows.map((r) => `${r.source_file}:${r.line_number} (${r.source_symbol || "module"})`);
-      const dependents = Array.from(new Set(callersRes.rows.map((r) => r.source_file)));
+
+      // Cross-repo org callers if orgId is provided and symbol is exported.
+      let crossRepoDependents: string[] = [];
+      if (orgId) {
+        const crossRes = await this.pool.query<{ full_name: string; source_file: string; line_number: number }>(
+          `SELECT r.full_name, e.source_file, e.line_number
+           FROM repo_graph_edges e
+           JOIN repositories r ON r.repo_id = e.repo_id
+           WHERE r.tenant_id = $1
+             AND e.repo_id <> $2
+             AND (e.target_symbol = $3 OR ($4::text IS NOT NULL AND e.target_symbol_id = $4))
+           LIMIT 15`,
+          [orgId, repoId, sym.symbol_name, sym.symbol_id]
+        );
+        crossRepoDependents = crossRes.rows.map((r) => `${r.full_name}:${r.source_file}:${r.line_number}`);
+      }
+
+      if (callersRes.rows.length === 0 && crossRepoDependents.length === 0) continue;
+      const callers = [
+        ...callersRes.rows.map((r) => `${r.source_file}:${r.line_number} (${r.source_symbol || "module"}, hop=${r.depth})`),
+        ...crossRepoDependents,
+      ];
+      const dependents = Array.from(
+        new Set([...callersRes.rows.map((r) => r.source_file), ...crossRepoDependents])
+      );
       items.push({
         file: sym.file_path,
         symbol: sym.symbol_name,
         kind: sym.symbol_kind,
         callers,
         dependents,
-        summary: `${callers.length} cross-file reference(s) across ${dependents.length} file(s)`,
+        summary: `${callers.length} cross-file/transitive reference(s) across ${dependents.length} dependent(s)`,
       });
     }
     return items;
   }
 
   async queryCallers(repoId: string, symbol: string, filePath?: string): Promise<CallerReference[]> {
+    const qualifiedPrefix = filePath ? `${filePath}#${symbol}` : null;
     const res = await this.pool.query<CallerReference>(
-      `SELECT source_file, source_symbol, target_symbol, edge_kind, line_number
+      `SELECT source_file, source_symbol, target_symbol, target_symbol_id, edge_kind, line_number
        FROM repo_graph_edges
        WHERE repo_id = $1
-         AND target_symbol = $2
          AND ($3::text IS NULL OR source_file <> $3)
-       ORDER BY source_file ASC, line_number ASC
+         AND (
+           ($4::text IS NOT NULL AND target_symbol_id = $4)
+           OR (target_symbol_id IS NULL AND target_symbol = $2)
+           OR (target_symbol = $2)
+         )
+       ORDER BY (CASE WHEN target_symbol_id = $4 THEN 0 ELSE 1 END), source_file ASC, line_number ASC
        LIMIT 50`,
-      [repoId, symbol, filePath || null]
+      [repoId, symbol, filePath || null, qualifiedPrefix]
     );
     return res.rows;
   }
 
   async semanticSearch(repoId: string, query: string, topK = 10): Promise<SearchHit[]> {
     const vec = await generateEmbedding(query);
+    // Hybrid Reciprocal Rank Fusion (RRF): blend pgvector cosine rank + tsvector BM25 rank.
     const res = await this.pool.query<SearchHit>(
-      `SELECT file_path, symbol_name, start_line, end_line, content,
-              (1 - (embedding <=> $2::vector)) AS score
-       FROM code_chunks
-       WHERE repo_id = $1
-       ORDER BY embedding <=> $2::vector ASC
-       LIMIT $3`,
-      [repoId, toPgVectorLiteral(vec), topK]
+      `WITH vec_hits AS (
+         SELECT id, file_path, symbol_name, start_line, end_line, content,
+                ROW_NUMBER() OVER (ORDER BY embedding <=> $2::vector ASC) AS vec_rank
+         FROM code_chunks
+         WHERE repo_id = $1
+         ORDER BY embedding <=> $2::vector ASC
+         LIMIT 40
+       ),
+       fts_hits AS (
+         SELECT id, file_path, symbol_name, start_line, end_line, content,
+                ROW_NUMBER() OVER (ORDER BY ts_rank_cd(search_tsv, plainto_tsquery('simple', $3)) DESC) AS fts_rank
+         FROM code_chunks
+         WHERE repo_id = $1 AND search_tsv @@ plainto_tsquery('simple', $3)
+         LIMIT 40
+       ),
+       combined AS (
+         SELECT COALESCE(v.file_path, f.file_path) AS file_path,
+                COALESCE(v.symbol_name, f.symbol_name) AS symbol_name,
+                COALESCE(v.start_line, f.start_line) AS start_line,
+                COALESCE(v.end_line, f.end_line) AS end_line,
+                COALESCE(v.content, f.content) AS content,
+                COALESCE(1.0 / (60.0 + v.vec_rank), 0.0) + COALESCE(1.0 / (60.0 + f.fts_rank), 0.0) AS score
+         FROM vec_hits v
+         FULL OUTER JOIN fts_hits f ON v.id = f.id
+       )
+       SELECT file_path, symbol_name, start_line, end_line, content, score
+       FROM combined
+       ORDER BY score DESC
+       LIMIT $4`,
+      [repoId, toPgVectorLiteral(vec), query, topK]
     );
     return res.rows;
   }

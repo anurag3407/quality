@@ -23,6 +23,9 @@ test("processThreadReplyJob handles question, @quality fix suggestion, @quality 
   const ghClient: ThreadGitHubClient = {
     rest: {
       pulls: {
+        get: (async () => ({
+          data: { head: { ref: "feat/auth", sha: "headsha" } },
+        })) as unknown as ThreadGitHubClient["rest"]["pulls"]["get"],
         listReviewComments: (async () => ({
           data: [
             { id: 100, user: { login: "quality[bot]" }, body: "Missing rate limit on login handler <!-- ocr-1-1-abc -->" },
@@ -39,10 +42,14 @@ test("processThreadReplyJob handles question, @quality fix suggestion, @quality 
       repos: {
         getContent: (async () => ({
           data: {
+            sha: "blobsha123",
             content: Buffer.from("export function login(req: Req) {\n  return authenticate(req);\n}\n").toString("base64"),
             encoding: "base64",
           },
         })) as unknown as ThreadGitHubClient["rest"]["repos"]["getContent"],
+        createOrUpdateFileContents: (async () => ({
+          data: { commit: { sha: "deadbeef1234567" } },
+        })) as unknown as ThreadGitHubClient["rest"]["repos"]["createOrUpdateFileContents"],
       },
     },
   };

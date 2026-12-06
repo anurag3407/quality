@@ -8,6 +8,7 @@ import React, { useEffect, useState } from "react";
 interface RepoItem {
   repo_id: string;
   full_name: string;
+  vcs_provider?: string;
   default_branch: string;
   enabled: boolean;
   last_indexed_sha?: string | null;
@@ -18,6 +19,16 @@ interface RepoItem {
     resolve_outdated?: string;
     checkpoint_range?: boolean;
     custom_rules?: unknown;
+    merge_gate?: {
+      block_on_severity?: string;
+      require_sast_pass?: boolean;
+    };
+    issue_tracker?: {
+      provider?: string;
+      base_url?: string;
+      email?: string;
+      has_token?: boolean;
+    };
     byok?: {
       provider?: string;
       model?: string;
@@ -48,6 +59,25 @@ interface TeamMemory {
   source_pr?: number | null;
 }
 
+interface AuditEvent {
+  id: string;
+  actor_login: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  created_at: string;
+}
+
+interface CommentFeedback {
+  id: string;
+  pr_number: number;
+  path: string;
+  reactions_plus: number;
+  reactions_minus: number;
+  resolved_by_human: boolean;
+  signal_score: number;
+}
+
 interface AuthState {
   authenticated: boolean;
   installUrl: string;
@@ -64,24 +94,29 @@ export default function DashboardPage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
-  const [tab, setTab] = useState<"settings" | "reviews" | "memories">("settings");
+  const [tab, setTab] = useState<"settings" | "reviews" | "memories" | "audit">("settings");
   const [reviews, setReviews] = useState<ReviewJob[]>([]);
   const [memories, setMemories] = useState<TeamMemory[]>([]);
+  const [feedback, setFeedback] = useState<CommentFeedback[]>([]);
+  const [audits, setAudits] = useState<AuditEvent[]>([]);
   const [statusMsg, setStatusMsg] = useState<string>("");
 
-  // Form states for selected repository
   const [effort, setEffort] = useState("medium");
   const [language, setLanguage] = useState("");
   const [routeBelow, setRouteBelow] = useState("");
   const [resolveOutdated, setResolveOutdated] = useState("true");
   const [checkpointRange, setCheckpointRange] = useState(true);
+  const [blockSeverity, setBlockSeverity] = useState("none");
+  const [requireSastPass, setRequireSastPass] = useState(false);
+  const [trackerProvider, setTrackerProvider] = useState("");
+  const [trackerBaseUrl, setTrackerBaseUrl] = useState("");
+  const [trackerToken, setTrackerToken] = useState("");
   const [customRulesText, setCustomRulesText] = useState("");
   const [byokProvider, setByokProvider] = useState("openai");
   const [byokModel, setByokModel] = useState("");
   const [byokUrl, setByokUrl] = useState("");
   const [byokApiKey, setByokApiKey] = useState("");
 
-  // New team memory form
   const [newMemGlob, setNewMemGlob] = useState("*");
   const [newMemRule, setNewMemRule] = useState("");
   const [newMemPolarity, setNewMemPolarity] = useState<"positive" | "negative">("positive");
@@ -91,13 +126,19 @@ export default function DashboardPage() {
     const me = (await meRes.json()) as AuthState;
     setAuth(me);
     if (me.authenticated) {
-      const rRes = await fetch("/api/repos", { credentials: "include" });
+      const [rRes, aRes] = await Promise.all([
+        fetch("/api/repos", { credentials: "include" }),
+        fetch("/api/audit", { credentials: "include" }),
+      ]);
       if (rRes.ok) {
         const data = (await rRes.json()) as { repositories: RepoItem[] };
         setRepos(data.repositories);
         if (!selectedId && data.repositories.length > 0) {
           setSelectedId(data.repositories[0].repo_id);
         }
+      }
+      if (aRes.ok) {
+        setAudits(((await aRes.json()) as { events: AuditEvent[] }).events);
       }
     }
   }
@@ -115,6 +156,11 @@ export default function DashboardPage() {
     setRouteBelow(selectedRepo.settings?.route_severity_below || "");
     setResolveOutdated(selectedRepo.settings?.resolve_outdated || "true");
     setCheckpointRange(selectedRepo.settings?.checkpoint_range !== false);
+    setBlockSeverity(selectedRepo.settings?.merge_gate?.block_on_severity || "none");
+    setRequireSastPass(Boolean(selectedRepo.settings?.merge_gate?.require_sast_pass));
+    setTrackerProvider(selectedRepo.settings?.issue_tracker?.provider || "");
+    setTrackerBaseUrl(selectedRepo.settings?.issue_tracker?.base_url || "");
+    setTrackerToken("");
     setCustomRulesText(
       selectedRepo.settings?.custom_rules ? JSON.stringify(selectedRepo.settings.custom_rules, null, 2) : ""
     );
@@ -124,12 +170,14 @@ export default function DashboardPage() {
     setByokApiKey("");
 
     void (async () => {
-      const [revRes, memRes] = await Promise.all([
+      const [revRes, memRes, fbRes] = await Promise.all([
         fetch(`/api/repos/${selectedRepo.repo_id}/reviews`, { credentials: "include" }),
         fetch(`/api/repos/${selectedRepo.repo_id}/memories`, { credentials: "include" }),
+        fetch(`/api/repos/${selectedRepo.repo_id}/feedback`, { credentials: "include" }),
       ]);
       if (revRes.ok) setReviews(((await revRes.json()) as { reviews: ReviewJob[] }).reviews);
       if (memRes.ok) setMemories(((await memRes.json()) as { memories: TeamMemory[] }).memories);
+      if (fbRes.ok) setFeedback(((await fbRes.json()) as { feedback: CommentFeedback[] }).feedback);
     })();
   }, [selectedId, repos]);
 
@@ -169,6 +217,19 @@ export default function DashboardPage() {
           route_severity_below: routeBelow || undefined,
           resolve_outdated: resolveOutdated,
           checkpoint_range: checkpointRange,
+          merge_gate: {
+            block_on_severity: blockSeverity,
+            require_sast_pass: requireSastPass,
+          },
+          ...(trackerProvider
+            ? {
+                issue_tracker: {
+                  provider: trackerProvider,
+                  base_url: trackerBaseUrl.trim() || undefined,
+                  ...(trackerToken.trim() ? { token: trackerToken.trim() } : {}),
+                },
+              }
+            : {}),
           custom_rules: parsedRules,
           byok: {
             provider: byokProvider,
@@ -182,6 +243,7 @@ export default function DashboardPage() {
     if (res.ok) {
       setStatusMsg("Settings saved.");
       setByokApiKey("");
+      setTrackerToken("");
       await refreshAll();
     } else {
       setStatusMsg("Failed to save settings.");
@@ -228,6 +290,9 @@ export default function DashboardPage() {
     ? Math.min(100, Math.round((auth.tenant.tokens_used_this_month / Math.max(1, auth.tenant.monthly_token_limit)) * 100))
     : 0;
 
+  const pendingMemories = memories.filter((m) => !m.active);
+  const activeMemories = memories.filter((m) => m.active);
+
   return (
     <main className="container">
       <header className="header">
@@ -270,7 +335,7 @@ export default function DashboardPage() {
         <section className="panel" style={{ maxWidth: 640, margin: "40px auto", textAlign: "center" }}>
           <h2>Zero-config PR Reviews with Graph Blast Radius & Team Memory</h2>
           <p style={{ color: "var(--muted)" }}>
-            Install the GitHub App on your repositories and sign in to manage review rules, BYOK LLM keys, and learned team memories.
+            Install the GitHub App on your repositories and sign in to manage review rules, BYOK LLM keys, merge gates, and learned team memories.
           </p>
           <div style={{ display: "flex", justifyContent: "center", gap: 12, marginTop: 20 }}>
             <a className="btn btn-primary" href="/api/auth/github">
@@ -310,7 +375,9 @@ export default function DashboardPage() {
                   >
                     <div>
                       <div style={{ fontWeight: 500, fontSize: 14 }}>{r.full_name}</div>
-                      <div style={{ fontSize: 12, color: "var(--muted)" }}>branch: {r.default_branch}</div>
+                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                        {r.vcs_provider || "github"} · {r.default_branch}
+                      </div>
                     </div>
                     <button
                       className="btn"
@@ -348,6 +415,9 @@ export default function DashboardPage() {
                     </button>
                     <button className={`tab ${tab === "memories" ? "active" : ""}`} onClick={() => setTab("memories")}>
                       Team Memories ({memories.length})
+                    </button>
+                    <button className={`tab ${tab === "audit" ? "active" : ""}`} onClick={() => setTab("audit")}>
+                      Audit Log ({audits.length})
                     </button>
                   </div>
 
@@ -390,6 +460,53 @@ export default function DashboardPage() {
                         <label style={{ margin: 0 }}>Enable cross-push incremental checkpoints</label>
                       </div>
 
+                      <h4>GitHub Check Run & Merge Gate</h4>
+                      <div className="field">
+                        <label>Block PR Check Run on Severity</label>
+                        <select value={blockSeverity} onChange={(e) => setBlockSeverity(e.target.value)}>
+                          <option value="none">None (advisory only)</option>
+                          <option value="critical">Critical findings</option>
+                          <option value="high">High & Critical findings</option>
+                        </select>
+                      </div>
+                      <div className="field" style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={requireSastPass}
+                          onChange={(e) => setRequireSastPass(e.target.checked)}
+                        />
+                        <label style={{ margin: 0 }}>Require zero High/Critical SAST findings</label>
+                      </div>
+
+                      <h4>Issue Tracker Context (Linear / Jira)</h4>
+                      <div className="field">
+                        <label>Tracker Provider</label>
+                        <select value={trackerProvider} onChange={(e) => setTrackerProvider(e.target.value)}>
+                          <option value="">Disabled</option>
+                          <option value="linear">Linear</option>
+                          <option value="jira">Jira</option>
+                        </select>
+                      </div>
+                      {trackerProvider === "jira" && (
+                        <div className="field">
+                          <label>Jira Base URL</label>
+                          <input value={trackerBaseUrl} onChange={(e) => setTrackerBaseUrl(e.target.value)} placeholder="https://org.atlassian.net" />
+                        </div>
+                      )}
+                      {trackerProvider && (
+                        <div className="field">
+                          <label>
+                            API Token {selectedRepo.settings?.issue_tracker?.has_token ? "(stored encrypted)" : ""}
+                          </label>
+                          <input
+                            type="password"
+                            value={trackerToken}
+                            onChange={(e) => setTrackerToken(e.target.value)}
+                            placeholder="lin_api_... or Jira token"
+                          />
+                        </div>
+                      )}
+
                       <h4>BYOK LLM Provider (AES-256-GCM Encrypted)</h4>
                       <div className="field">
                         <label>Provider</label>
@@ -418,7 +535,7 @@ export default function DashboardPage() {
                       <div className="field">
                         <label>Custom Rules (.opencodereview/rule.json)</label>
                         <textarea
-                          rows={5}
+                          rows={4}
                           value={customRulesText}
                           onChange={(e) => setCustomRulesText(e.target.value)}
                           placeholder='{"rules": []}'
@@ -466,6 +583,30 @@ export default function DashboardPage() {
 
                   {tab === "memories" && (
                     <div>
+                      {pendingMemories.length > 0 && (
+                        <div className="panel" style={{ marginBottom: 16, borderColor: "var(--amber)" }}>
+                          <h4 style={{ marginTop: 0 }}>Suggested Memories from PR Feedback ({pendingMemories.length})</h4>
+                          <table className="table">
+                            <tbody>
+                              {pendingMemories.map((m) => (
+                                <tr key={m.id}>
+                                  <td><code>{m.path_glob}</code></td>
+                                  <td>{m.rule_text}</td>
+                                  <td style={{ display: "flex", gap: 6 }}>
+                                    <button className="btn btn-primary" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => void toggleMemoryActive(m)}>
+                                      Approve
+                                    </button>
+                                    <button className="btn btn-danger" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => void deleteMemory(m.id)}>
+                                      Dismiss
+                                    </button>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
                       <form onSubmit={addMemory} style={{ display: "flex", gap: 8, marginBottom: 16, flexWrap: "wrap" }}>
                         <input
                           style={{ width: 120, background: "#0d1117", border: "1px solid var(--border)", borderRadius: 6, padding: "6px 8px" }}
@@ -500,14 +641,14 @@ export default function DashboardPage() {
                           </tr>
                         </thead>
                         <tbody>
-                          {memories.map((m) => (
-                            <tr key={m.id} style={{ opacity: m.active ? 1 : 0.5 }}>
+                          {activeMemories.map((m) => (
+                            <tr key={m.id}>
                               <td><code>{m.path_glob}</code></td>
                               <td>{m.polarity}</td>
                               <td>{m.rule_text}</td>
                               <td style={{ display: "flex", gap: 6 }}>
                                 <button className="btn" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => void toggleMemoryActive(m)}>
-                                  {m.active ? "Disable" : "Approve"}
+                                  Disable
                                 </button>
                                 <button className="btn btn-danger" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => void deleteMemory(m.id)}>
                                   Delete
@@ -517,7 +658,56 @@ export default function DashboardPage() {
                           ))}
                         </tbody>
                       </table>
+
+                      {feedback.length > 0 && (
+                        <>
+                          <h4>Recent Implicit Feedback Signals ({feedback.length})</h4>
+                          <table className="table">
+                            <thead>
+                              <tr>
+                                <th>PR</th>
+                                <th>File</th>
+                                <th>+1 / -1</th>
+                                <th>Score</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {feedback.map((f) => (
+                                <tr key={f.id}>
+                                  <td>#{f.pr_number}</td>
+                                  <td><code>{f.path}</code></td>
+                                  <td>+{f.reactions_plus} / -{f.reactions_minus}</td>
+                                  <td>{f.signal_score}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </>
+                      )}
                     </div>
+                  )}
+
+                  {tab === "audit" && (
+                    <table className="table">
+                      <thead>
+                        <tr>
+                          <th>Actor</th>
+                          <th>Action</th>
+                          <th>Resource</th>
+                          <th>Timestamp</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {audits.map((a) => (
+                          <tr key={a.id}>
+                            <td>@{a.actor_login}</td>
+                            <td><code>{a.action}</code></td>
+                            <td>{a.resource_type}:{a.resource_id}</td>
+                            <td>{new Date(a.created_at).toLocaleString()}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   )}
                 </>
               )}

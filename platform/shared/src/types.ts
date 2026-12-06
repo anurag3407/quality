@@ -5,7 +5,10 @@ export const QUEUE_NAMES = {
   REVIEW: "quality-review-jobs",
   THREAD_REPLY: "quality-thread-reply-jobs",
   INDEX: "quality-index-jobs",
+  FEEDBACK_SYNC: "quality-feedback-sync-jobs",
 } as const;
+
+export type VCSProviderKind = "github" | "gitlab" | "bitbucket";
 
 export interface BYOKCredentials {
   provider?: string;
@@ -25,9 +28,20 @@ export interface RepositorySettings {
   checkpoint_range?: boolean;
   incremental?: boolean;
   sast_enabled?: boolean;
+  linters?: string[];
   max_tokens_budget?: number;
   timeout_minutes?: number;
   custom_rules?: unknown;
+  merge_gate?: {
+    block_on_severity?: "critical" | "high" | "none";
+    require_sast_pass?: boolean;
+  };
+  issue_tracker?: {
+    provider?: "linear" | "jira";
+    base_url?: string;
+    email?: string;
+    encrypted_token?: string;
+  };
   byok?: {
     provider?: string;
     protocol?: string;
@@ -42,12 +56,16 @@ export interface ReviewJobPayload {
   jobId: string;
   tenantId: string;
   installationId: number;
+  vcsProvider?: VCSProviderKind;
   repoId: string; // GitHub numeric or string repo id stored in DB
   owner: string;
   repo: string;
   fullName: string;
   defaultBranch: string;
   prNumber: number;
+  prTitle?: string;
+  prBody?: string;
+  headRepoFullName?: string;
   baseRef: string;
   baseSha: string;
   headSha: string;
@@ -60,10 +78,12 @@ export interface ThreadReplyJobPayload {
   jobId: string;
   tenantId: string;
   installationId: number;
+  vcsProvider?: VCSProviderKind;
   repoId: string;
   owner: string;
   repo: string;
   fullName: string;
+  headRepoFullName?: string;
   prNumber: number;
   commentId: number;
   inReplyToId?: number;
@@ -75,7 +95,22 @@ export interface ThreadReplyJobPayload {
   authorLogin: string;
   authorAssociation: string;
   body: string;
+  headRef?: string;
   headSha?: string;
+  settings: RepositorySettings;
+}
+
+export interface FeedbackSyncJobPayload {
+  jobId: string;
+  tenantId: string;
+  installationId: number;
+  repoId: string;
+  owner: string;
+  repo: string;
+  fullName: string;
+  prNumber: number;
+  merged: boolean;
+  headSha: string;
   settings: RepositorySettings;
 }
 

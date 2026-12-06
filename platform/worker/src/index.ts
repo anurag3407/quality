@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 alibaba/open-code-review Contributors
 
+import http from "http";
 import path from "path";
 import { Worker } from "bullmq";
 import IORedis from "ioredis";
-import { createPool, ensureSchema, QUEUE_NAMES, ReviewJobPayload, ThreadReplyJobPayload } from "@quality/shared";
+import {
+  createPool,
+  defaultMetrics,
+  ensureSchema,
+  FeedbackSyncJobPayload,
+  QUEUE_NAMES,
+  ReviewJobPayload,
+  ThreadReplyJobPayload,
+} from "@quality/shared";
+import { processFeedbackSyncJob } from "./feedback-worker";
 import { processReviewJob } from "./review-worker";
 import { processThreadReplyJob } from "./thread-worker";
 
@@ -83,7 +93,44 @@ async function main(): Promise<void> {
     console.error(`[worker] thread job ${job?.id} failed:`, err);
   });
 
-  console.log(`[worker] listening on queues ${QUEUE_NAMES.REVIEW}, ${QUEUE_NAMES.THREAD_REPLY}`);
+  const feedbackWorker = new Worker<FeedbackSyncJobPayload>(
+    QUEUE_NAMES.FEEDBACK_SYNC,
+    async (job) => {
+      return processFeedbackSyncJob(job.data, {
+        pool,
+        masterKey,
+        appId,
+        privateKey,
+        appSlug,
+        defaultLLM,
+      });
+    },
+    {
+      connection,
+      concurrency: Number(process.env.WORKER_CONCURRENCY || 2),
+    }
+  );
+
+  feedbackWorker.on("failed", (job, err) => {
+    console.error(`[worker] feedback job ${job?.id} failed:`, err);
+  });
+
+  const metricsPort = Number(process.env.WORKER_METRICS_PORT || 9091);
+  http
+    .createServer((req, res) => {
+      if (req.url === "/metrics") {
+        res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4" });
+        res.end(defaultMetrics.render());
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"ok":true}');
+    })
+    .listen(metricsPort, "0.0.0.0");
+
+  console.log(
+    `[worker] listening on queues ${QUEUE_NAMES.REVIEW}, ${QUEUE_NAMES.THREAD_REPLY}, ${QUEUE_NAMES.FEEDBACK_SYNC} (metrics :${metricsPort})`
+  );
 }
 
 if (require.main === module) {

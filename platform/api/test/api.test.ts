@@ -4,11 +4,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { decryptSecret, IndexJobPayload, ReviewJobPayload, ThreadReplyJobPayload } from "@quality/shared";
+import {
+  decryptSecret,
+  FeedbackSyncJobPayload,
+  IndexJobPayload,
+  ReviewJobPayload,
+  ThreadReplyJobPayload,
+} from "@quality/shared";
 import { signSessionToken } from "../src/auth";
 import { JobDispatcher } from "../src/queue";
 import { buildApp } from "../src/server";
-import { ControlPlaneStore, RepositoryRow, ReviewJobRow, TeamMemoryRow, TenantRow } from "../src/store";
+import {
+  AuditEventRow,
+  CommentFeedbackRow,
+  ControlPlaneStore,
+  RepositoryRow,
+  ReviewJobRow,
+  TeamMemoryRow,
+  TenantRow,
+} from "../src/store";
 
 class InMemoryStore implements ControlPlaneStore {
   tenants = new Map<string, TenantRow>();
@@ -16,6 +30,8 @@ class InMemoryStore implements ControlPlaneStore {
   repos = new Map<string, RepositoryRow>();
   jobs = new Map<string, ReviewJobRow>();
   memories = new Map<string, TeamMemoryRow>();
+  feedback: CommentFeedbackRow[] = [];
+  audits: AuditEventRow[] = [];
 
   async syncInstallation(input: {
     installationId: number;
@@ -183,12 +199,38 @@ class InMemoryStore implements ControlPlaneStore {
     this.memories.delete(memoryId);
     return true;
   }
+  async listCommentFeedback(repoId: string) {
+    return this.feedback.filter((f) => f.repo_id === repoId);
+  }
+  async recordAuditEvent(input: {
+    tenantId: string;
+    actorLogin: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    metadata?: Record<string, unknown>;
+  }) {
+    this.audits.push({
+      id: `aud-${this.audits.length + 1}`,
+      tenant_id: input.tenantId,
+      actor_login: input.actorLogin,
+      action: input.action,
+      resource_type: input.resourceType,
+      resource_id: input.resourceId,
+      metadata: input.metadata || {},
+      created_at: new Date().toISOString(),
+    });
+  }
+  async listAuditEvents(tenantId: string) {
+    return this.audits.filter((a) => a.tenant_id === tenantId);
+  }
 }
 
 class MemoryDispatcher implements JobDispatcher {
   reviews: Array<{ payload: ReviewJobPayload; superseded: string[] }> = [];
   threadReplies: ThreadReplyJobPayload[] = [];
   indexes: IndexJobPayload[] = [];
+  feedbackSyncs: FeedbackSyncJobPayload[] = [];
   async enqueueReview(payload: ReviewJobPayload, superseded: string[]) {
     this.reviews.push({ payload, superseded });
   }
@@ -197,6 +239,9 @@ class MemoryDispatcher implements JobDispatcher {
   }
   async enqueueIndex(payload: IndexJobPayload) {
     this.indexes.push(payload);
+  }
+  async enqueueFeedbackSync(payload: FeedbackSyncJobPayload) {
+    this.feedbackSyncs.push(payload);
   }
   async close() {}
 }
@@ -453,4 +498,95 @@ test("API webhooks enforce HMAC, sync installations, supersede PR jobs, gate com
     headers: { authorization: `Bearer ${token}` },
   });
   assert.equal(memDel.statusCode, 200);
+
+  // 8. pull_request closed triggers feedback sync job
+  const prClosed = JSON.stringify({
+    action: "closed",
+    repository: { id: 777, full_name: "acme/web" },
+    pull_request: { number: 12, merged: true, head: { sha: "ccc" } },
+  });
+  const closedRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/github",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": "pull_request",
+      "x-hub-signature-256": signWebhook(prClosed, webhookSecret),
+    },
+    payload: prClosed,
+  });
+  assert.equal(closedRes.statusCode, 202);
+  assert.equal(dispatcher.feedbackSyncs.length, 1);
+
+  // 9. GitLab & Bitbucket webhooks + issue_tracker encryption + audit log + metrics
+  const glPayload = JSON.stringify({
+    object_kind: "merge_request",
+    project: { id: 777, path_with_namespace: "acme/web", default_branch: "main" },
+    object_attributes: {
+      iid: 20,
+      action: "open",
+      title: "ENG-99 fix",
+      target_branch: "main",
+      diff_refs: { base_sha: "111", head_sha: "222" },
+    },
+    user: { username: "alice" },
+  });
+  const glRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/gitlab",
+    headers: { "content-type": "application/json", "x-gitlab-token": webhookSecret, "x-gitlab-event": "Merge Request Hook" },
+    payload: glPayload,
+  });
+  assert.equal(glRes.statusCode, 202);
+  assert.equal(glRes.json().provider, "gitlab");
+
+  const bbPayload = JSON.stringify({
+    repository: { full_name: "acme/web", mainbranch: { name: "main" } },
+    pullrequest: {
+      id: 21,
+      title: "Bitbucket PR",
+      destination: { branch: { name: "main" }, commit: { hash: "aaa" } },
+      source: { commit: { hash: "bbb" } },
+    },
+    actor: { nickname: "bob" },
+  });
+  const bbRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/bitbucket",
+    headers: {
+      "content-type": "application/json",
+      "x-event-key": "pullrequest:created",
+      "x-hub-signature": signWebhook(bbPayload, webhookSecret),
+    },
+    payload: bbPayload,
+  });
+  assert.equal(bbRes.statusCode, 202);
+  assert.equal(bbRes.json().provider, "bitbucket");
+
+  const trackerPatch = await app.inject({
+    method: "PATCH",
+    url: "/api/repos/777",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    payload: JSON.stringify({
+      settings: {
+        merge_gate: { block_on_severity: "high", require_sast_pass: true },
+        issue_tracker: { provider: "linear", token: "lin_secret_token" },
+      },
+    }),
+  });
+  assert.equal(trackerPatch.statusCode, 200);
+  assert.equal(trackerPatch.json().repository.settings.issue_tracker.has_token, true);
+  assert.equal(trackerPatch.json().repository.settings.issue_tracker.encrypted_token, undefined);
+
+  const auditRes = await app.inject({
+    method: "GET",
+    url: "/api/audit",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(auditRes.statusCode, 200);
+  assert.ok(auditRes.json().events.length >= 4);
+
+  const metricsRes = await app.inject({ method: "GET", url: "/metrics" });
+  assert.equal(metricsRes.statusCode, 200);
+  assert.ok(metricsRes.body.includes("quality_webhooks_accepted_total"));
 });
