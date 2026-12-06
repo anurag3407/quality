@@ -16,6 +16,7 @@ import {
 } from "@quality/shared";
 import { processFeedbackSyncJob } from "./feedback-worker";
 import { processReviewJob } from "./review-worker";
+import { probeAvailableLinters } from "./sast";
 import { processThreadReplyJob } from "./thread-worker";
 
 async function main(): Promise<void> {
@@ -78,6 +79,7 @@ async function main(): Promise<void> {
         masterKey,
         appId,
         privateKey,
+        appSlug,
         indexerUrl,
         indexerToken,
         defaultLLM,
@@ -116,6 +118,7 @@ async function main(): Promise<void> {
   });
 
   const metricsPort = Number(process.env.WORKER_METRICS_PORT || 9091);
+  probeAvailableLinters().catch(() => undefined);
   http
     .createServer((req, res) => {
       if (req.url === "/metrics") {

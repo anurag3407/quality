@@ -7,10 +7,19 @@ import { TenantRow } from "./store";
 
 const COOKIE_NAME = "quality_session";
 
+export type OrgRole = "owner" | "admin" | "member" | "viewer";
+
 export interface SessionClaims {
   tenantId: string;
   login: string;
+  userId?: string;
+  role?: OrgRole;
   exp: number;
+}
+
+export function hasRequiredRole(claims: SessionClaims, allowed: OrgRole[]): boolean {
+  const effectiveRole: OrgRole = claims.role || "owner";
+  return allowed.includes(effectiveRole);
 }
 
 export function signSessionToken(claims: SessionClaims, secret: string): string {
@@ -52,11 +61,18 @@ export function getSessionFromRequest(req: FastifyRequest, secret: string): Sess
   return verifySessionToken(cookieToken, secret);
 }
 
-export function setSessionCookie(reply: FastifyReply, tenant: TenantRow, secret: string): string {
+export function setSessionCookie(
+  reply: FastifyReply,
+  tenant: TenantRow,
+  secret: string,
+  extra?: { userId?: string; role?: OrgRole }
+): string {
   const token = signSessionToken(
     {
       tenantId: tenant.id,
       login: tenant.account_login,
+      userId: extra?.userId,
+      role: extra?.role || "owner",
       exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
     },
     secret

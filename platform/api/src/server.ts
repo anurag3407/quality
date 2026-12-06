@@ -11,6 +11,7 @@ import {
   verifyGitLabWebhookToken,
 } from "@quality/shared";
 import Fastify, { FastifyInstance } from "fastify";
+import { handleStripeWebhook, verifyStripeSignature } from "./billing";
 import { registerDashboardRoutes, DashboardRoutesDeps } from "./routes/dashboard";
 import {
   handleGitHubWebhook,
@@ -24,6 +25,7 @@ export type AppConfig = WebhookDeps &
     corsOrigin?: string;
     gitlabWebhookSecret?: string;
     bitbucketWebhookSecret?: string;
+    stripeWebhookSecret?: string;
   };
 
 export function buildApp(deps: AppConfig): FastifyInstance {
@@ -84,6 +86,17 @@ export function buildApp(deps: AppConfig): FastifyInstance {
     }
     const ev = normalizeBitbucketWebhook(req.headers["x-event-key"] as string | undefined, (req.body || {}) as Record<string, any>);
     const result = await handleNormalizedVCSWebhook(ev, deps);
+    return reply.code(result.status).send(result.body);
+  });
+
+  app.post("/webhooks/stripe", async (req, reply) => {
+    const rawBody = (req as { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body || {}), "utf8");
+    const sig = req.headers["stripe-signature"] as string | undefined;
+    const secret = deps.stripeWebhookSecret || deps.webhookSecret;
+    if (!verifyStripeSignature(rawBody, sig, secret)) {
+      return reply.code(401).send({ error: "Invalid Stripe signature" });
+    }
+    const result = await handleStripeWebhook((req.body || {}) as Record<string, any>, deps.store);
     return reply.code(result.status).send(result.body);
   });
 

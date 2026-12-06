@@ -7,3 +7,4 @@ export * from "./embeddings";
 export * from "./db";
 export * from "./metrics";
 export * from "./vcs";
+export * from "./git-mirror";

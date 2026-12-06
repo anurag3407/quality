@@ -74,8 +74,8 @@ export async function resolvePRCheckpoint(opts: {
   return {
     mode: resolved.mode,
     reason: resolved.reason,
-    from: resolved.from,
-    to: resolved.to,
+    from: resolved.from || opts.mergeBase || opts.baseRef,
+    to: resolved.to || opts.headSha,
     carry: read?.rawMarker || "",
     fingerprint,
     noop: resolved.mode === "checkpoint" && resolved.reason === "same_head_noop",

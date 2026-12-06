@@ -49,8 +49,7 @@ services:
   indexer:
     build:
       context: ..
-      dockerfile: platform/Dockerfile
-    command: ["node", "platform/indexer/dist/src/index.js"]
+      dockerfile: platform/Dockerfile.indexer
     ports:
       - "8081:8081"
     env_file:
@@ -60,6 +59,10 @@ services:
       PORT: "8081"
       DATABASE_URL: postgres://quality:quality_dev_password@postgres:5432/quality
       REDIS_URL: redis://redis:6379
+      GIT_MIRROR_ROOT: /var/lib/quality/mirrors
+      AUTO_SCIP_ENABLED: "true"
+    volumes:
+      - git_mirrors:/var/lib/quality/mirrors
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,6 +82,12 @@ services:
       REDIS_URL: redis://redis:6379
       INDEXER_URL: http://indexer:8081
       QUALITY_BINARY_PATH: /usr/local/bin/quality
+      GIT_MIRROR_ROOT: /var/lib/quality/mirrors
+      SAST_SANDBOX_MODE: direct
+      SANDBOX_LINTER_IMAGE: quality-linters:latest
+      WORKER_LLM_PROXY: "1"
+    volumes:
+      - git_mirrors:/var/lib/quality/mirrors
     depends_on:
       postgres:
         condition: service_healthy
@@ -86,6 +95,14 @@ services:
         condition: service_healthy
       indexer:
         condition: service_started
+
+  linters:
+    profiles: ["tools"]
+    build:
+      context: ..
+      dockerfile: platform/Dockerfile.linters
+    image: quality-linters:latest
+    command: ["semgrep", "--version"]
 
   web:
     build:
@@ -104,3 +121,4 @@ services:
 
 volumes:
   pgdata:
+  git_mirrors:

@@ -2,42 +2,91 @@
 // Copyright 2026 alibaba/open-code-review Contributors
 
 import crypto from "crypto";
+import { defaultMetrics } from "./metrics";
 
-export const EMBEDDING_DIM = 1536;
+export const EMBEDDING_DIM = 1024;
 
-/**
- * Computes a normalized 1536-d embedding via Voyage Code, OpenAI, or Ollama
- * when configured, falling back deterministically to a local multi-hash
- * embedding so vector search works offline and in tests.
- */
-export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Promise<number[]> {
+export type EmbeddingBackendMode = "voyage" | "openai" | "ollama" | "tei" | "hash_fallback";
+
+export function getEmbeddingBackendMode(): EmbeddingBackendMode {
   const provider = (process.env.EMBEDDING_PROVIDER || "").trim().toLowerCase();
   const apiUrl = (process.env.EMBEDDING_API_URL || "").trim();
   const apiKey = (process.env.EMBEDDING_API_KEY || "").trim();
+  if (apiUrl && (provider === "tei" || provider === "onnx_http")) return "tei";
+  if (apiUrl && provider === "ollama") return "ollama";
+  if (apiUrl && apiKey && provider === "voyage") return "voyage";
+  if (apiUrl && apiKey) return "openai";
+  return "hash_fallback";
+}
 
-  if (apiUrl && (apiKey || provider === "ollama")) {
+export function isNeuralEmbeddingsEnabled(): boolean {
+  return getEmbeddingBackendMode() !== "hash_fallback";
+}
+
+/**
+ * Computes normalized embeddings in batches via Voyage Code, OpenAI, Ollama, or TEI/ONNX HTTP
+ * when configured, falling back deterministically to a local multi-hash embedding offline.
+ */
+export async function generateEmbeddingsBatch(texts: string[], dim = EMBEDDING_DIM): Promise<number[][]> {
+  if (texts.length === 0) return [];
+  const mode = getEmbeddingBackendMode();
+  const apiUrl = (process.env.EMBEDDING_API_URL || "").trim();
+  const apiKey = (process.env.EMBEDDING_API_KEY || "").trim();
+
+  if (mode === "tei") {
     try {
-      if (provider === "ollama") {
-        const model = (process.env.EMBEDDING_MODEL || "nomic-embed-text").trim();
+      const res = await fetch(apiUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+        },
+        body: JSON.stringify({ inputs: texts.map((t) => t.slice(0, 8000)), truncate: true }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as number[][] | { data?: Array<{ embedding?: number[] }> };
+        const rawVecs = Array.isArray(data) ? data : (data.data || []).map((d) => d.embedding || []);
+        if (rawVecs.length === texts.length && rawVecs.every((v) => Array.isArray(v) && v.length > 0)) {
+          defaultMetrics.inc("quality_embedding_requests_total", "Embedding generations", { mode: "tei" }, texts.length);
+          return rawVecs.map((v) => fitVectorDim(v, dim));
+        }
+      }
+    } catch {
+      // Fall through to hash fallback.
+    }
+  } else if (mode === "ollama") {
+    try {
+      const model = (process.env.EMBEDDING_MODEL || "mxbai-embed-large").trim();
+      const out: number[][] = [];
+      for (const text of texts) {
         const res = await fetch(apiUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ model, prompt: text.slice(0, 8000) }),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(10000),
         });
-        if (res.ok) {
-          const data = (await res.json()) as { embedding?: number[] };
-          if (Array.isArray(data.embedding) && data.embedding.length > 0) {
-            return fitVectorDim(data.embedding, dim);
-          }
-        }
-      } else {
-        const defaultModel = provider === "voyage" ? "voyage-code-3" : "text-embedding-3-small";
-        const model = (process.env.EMBEDDING_MODEL || defaultModel).trim();
+        if (!res.ok) throw new Error("ollama error");
+        const data = (await res.json()) as { embedding?: number[] };
+        if (!Array.isArray(data.embedding) || data.embedding.length === 0) throw new Error("empty ollama vec");
+        out.push(fitVectorDim(data.embedding, dim));
+      }
+      defaultMetrics.inc("quality_embedding_requests_total", "Embedding generations", { mode: "ollama" }, texts.length);
+      return out;
+    } catch {
+      // Fall through to hash fallback.
+    }
+  } else if (mode === "voyage" || mode === "openai") {
+    try {
+      const defaultModel = mode === "voyage" ? "voyage-code-3" : "text-embedding-3-small";
+      const model = (process.env.EMBEDDING_MODEL || defaultModel).trim();
+      const out: number[][] = [];
+      for (let i = 0; i < texts.length; i += 64) {
+        const chunk = texts.slice(i, i + 64).map((t) => t.slice(0, 8000));
         const body: Record<string, unknown> =
-          provider === "voyage"
-            ? { input: [text.slice(0, 8000)], model, output_dimension: dim }
-            : { input: text.slice(0, 8000), model, dimensions: dim };
+          mode === "voyage"
+            ? { input: chunk, model, output_dimension: dim }
+            : { input: chunk, model, dimensions: dim };
         const res = await fetch(apiUrl, {
           method: "POST",
           headers: {
@@ -45,21 +94,30 @@ export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Prom
             Authorization: `Bearer ${apiKey}`,
           },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(15000),
         });
-        if (res.ok) {
-          const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
-          const vec = data?.data?.[0]?.embedding;
-          if (Array.isArray(vec) && vec.length > 0) {
-            return fitVectorDim(vec, dim);
-          }
+        if (!res.ok) throw new Error(`Embedding HTTP ${res.status}`);
+        const data = (await res.json()) as { data?: Array<{ embedding?: number[] }> };
+        const vecs = (data.data || []).map((d) => d.embedding || []);
+        if (vecs.length !== chunk.length || vecs.some((v) => v.length === 0)) {
+          throw new Error("Incomplete batch embedding response");
         }
+        out.push(...vecs.map((v) => fitVectorDim(v, dim)));
       }
+      defaultMetrics.inc("quality_embedding_requests_total", "Embedding generations", { mode }, texts.length);
+      return out;
     } catch {
-      // Fall back to deterministic local hash embedding.
+      // Fall through to hash fallback.
     }
   }
-  return localHashEmbedding(text, dim);
+
+  defaultMetrics.inc("quality_embedding_requests_total", "Embedding generations", { mode: "hash_fallback" }, texts.length);
+  return texts.map((t) => localHashEmbedding(t, dim));
+}
+
+export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Promise<number[]> {
+  const [vec] = await generateEmbeddingsBatch([text], dim);
+  return vec;
 }
 
 function fitVectorDim(vec: number[], dim: number): number[] {

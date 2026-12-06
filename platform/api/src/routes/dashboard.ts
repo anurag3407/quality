@@ -3,7 +3,7 @@
 
 import { FastifyInstance } from "fastify";
 import { encryptSecret, RepositorySettings } from "@quality/shared";
-import { clearSessionCookie, getSessionFromRequest, setSessionCookie } from "../auth";
+import { clearSessionCookie, getSessionFromRequest, hasRequiredRole, OrgRole, setSessionCookie } from "../auth";
 import { JobDispatcher } from "../queue";
 import { ControlPlaneStore, RepositoryRow } from "../store";
 
@@ -16,6 +16,8 @@ export interface DashboardRoutesDeps {
   oauthClientSecret?: string;
   githubAppInstallUrl?: string;
   webBaseUrl?: string;
+  indexerUrl?: string;
+  indexerToken?: string;
 }
 
 function sanitizeRepositoryForResponse(row: RepositoryRow) {
@@ -35,6 +37,15 @@ function sanitizeRepositoryForResponse(row: RepositoryRow) {
     delete tracker.token;
     tracker.has_token = hasToken;
     settings.issue_tracker = tracker;
+  }
+  if (settings.vcs_auth && typeof settings.vcs_auth === "object") {
+    const vcsAuth = { ...(settings.vcs_auth as Record<string, unknown>) };
+    const hasToken = Boolean(vcsAuth.encrypted_token);
+    delete vcsAuth.encrypted_token;
+    delete vcsAuth.token;
+    delete vcsAuth.webhook_secret_encrypted;
+    vcsAuth.has_vcs_token = hasToken;
+    settings.vcs_auth = vcsAuth;
   }
   return { ...row, settings };
 }
@@ -81,7 +92,18 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
       accountLogin: ghUser.login,
       accountType: ghUser.type || "User",
     });
-    setSessionCookie(reply, tenant, deps.sessionSecret);
+    const member = await deps.store
+      .upsertOrgMembership({
+        tenantId: tenant.id,
+        userLogin: ghUser.login,
+        githubUserId: ghUser.id,
+        role: "owner",
+      })
+      .catch(() => null);
+    setSessionCookie(reply, tenant, deps.sessionSecret, {
+      userId: member?.user_id,
+      role: member?.role || "owner",
+    });
     return reply.redirect(deps.webBaseUrl || "http://localhost:3000");
   });
 
@@ -93,6 +115,7 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
     const tenant = await deps.store.getTenant(claims.tenantId);
     return reply.send({
       authenticated: Boolean(tenant),
+      role: claims.role || "owner",
       tenant: tenant
         ? {
             id: tenant.id,
@@ -130,6 +153,9 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
   app.patch("/api/repos/:repoId", async (req, reply) => {
     const claims = getSessionFromRequest(req, deps.sessionSecret);
     if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
     const { repoId } = req.params as { repoId: string };
     const body = (req.body || {}) as {
       enabled?: boolean;
@@ -240,6 +266,9 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
   app.post("/api/repos/:repoId/memories", async (req, reply) => {
     const claims = getSessionFromRequest(req, deps.sessionSecret);
     if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
     const { repoId } = req.params as { repoId: string };
     const repo = await deps.store.getRepositoryById(repoId);
     if (!repo || repo.tenant_id !== claims.tenantId) {
@@ -274,6 +303,9 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
   app.patch("/api/memories/:memoryId", async (req, reply) => {
     const claims = getSessionFromRequest(req, deps.sessionSecret);
     if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
     const { memoryId } = req.params as { memoryId: string };
     const body = (req.body || {}) as {
       path_glob?: string;
@@ -297,6 +329,9 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
   app.delete("/api/memories/:memoryId", async (req, reply) => {
     const claims = getSessionFromRequest(req, deps.sessionSecret);
     if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
     const { memoryId } = req.params as { memoryId: string };
     const deleted = await deps.store.deleteTeamMemory(memoryId, claims.tenantId);
     if (!deleted) return reply.code(404).send({ error: "Memory not found" });
@@ -325,8 +360,151 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
   app.get("/api/audit", async (req, reply) => {
     const claims = getSessionFromRequest(req, deps.sessionSecret);
     if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
     const events = await deps.store.listAuditEvents(claims.tenantId, 100);
     return reply.send({ events });
+  });
+
+  app.get("/api/org/members", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
+    const members = await deps.store.listOrgMembers(claims.tenantId);
+    return reply.send({ members });
+  });
+
+  app.post("/api/org/members", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
+    const body = (req.body || {}) as { login?: string; role?: OrgRole };
+    const role: OrgRole = body.role && ["owner", "admin", "member", "viewer"].includes(body.role) ? body.role : "member";
+    if (!body.login?.trim()) return reply.code(400).send({ error: "login is required" });
+    const member = await deps.store.upsertOrgMembership({
+      tenantId: claims.tenantId,
+      userLogin: body.login.trim(),
+      role,
+    });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "org.member_updated",
+      resourceType: "org_member",
+      resourceId: member.login,
+      metadata: { role: member.role },
+    });
+    return reply.code(201).send({ member });
+  });
+
+  app.get("/api/billing", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    const [tenant, subscription, usage] = await Promise.all([
+      deps.store.getTenant(claims.tenantId),
+      deps.store.getSubscription(claims.tenantId),
+      deps.store.listUsageLedger(claims.tenantId, 30),
+    ]);
+    return reply.send({ tenant, subscription, usage });
+  });
+
+  app.post("/api/repos/connect-vcs", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
+    const body = (req.body || {}) as {
+      vcs_provider?: "gitlab" | "bitbucket";
+      full_name?: string;
+      default_branch?: string;
+      external_id?: string;
+      base_url?: string;
+      token?: string;
+    };
+    if (!body.vcs_provider || !["gitlab", "bitbucket"].includes(body.vcs_provider) || !body.full_name?.includes("/")) {
+      return reply.code(400).send({ error: "vcs_provider (gitlab|bitbucket) and full_name (owner/repo) are required" });
+    }
+    if (!body.token?.trim()) {
+      return reply.code(400).send({ error: "token is required for GitLab/Bitbucket connection" });
+    }
+    const encryptedToken = encryptSecret(body.token.trim(), deps.masterKey, `tenant:${claims.tenantId}`);
+    const repo = await deps.store.connectVcsRepository({
+      tenantId: claims.tenantId,
+      vcsProvider: body.vcs_provider,
+      fullName: body.full_name.trim(),
+      defaultBranch: (body.default_branch || "main").trim(),
+      externalId: body.external_id?.trim(),
+      settings: {
+        vcs_auth: {
+          base_url: body.base_url?.trim() || undefined,
+          token_type: body.vcs_provider === "gitlab" ? "gitlab_pat" : "bitbucket_token",
+          encrypted_token: encryptedToken,
+        },
+      },
+    });
+    const [owner, name] = repo.full_name.split("/");
+    await deps.dispatcher.enqueueIndex({
+      jobId: `idx-${repo.repo_id}-${Date.now()}`,
+      tenantId: claims.tenantId,
+      orgId: claims.tenantId,
+      installationId: repo.installation_id,
+      vcsProvider: body.vcs_provider,
+      repoId: repo.repo_id,
+      owner,
+      repo: name,
+      fullName: repo.full_name,
+      defaultBranch: repo.default_branch,
+      afterSha: "HEAD",
+      mode: "full",
+      settings: repo.settings,
+    });
+    await deps.store.recordAuditEvent({
+      tenantId: claims.tenantId,
+      actorLogin: claims.login,
+      action: "repository.vcs_connected",
+      resourceType: "repository",
+      resourceId: repo.repo_id,
+      metadata: { vcs_provider: body.vcs_provider, full_name: repo.full_name },
+    });
+    return reply.code(201).send({ repository: sanitizeRepositoryForResponse(repo) });
+  });
+
+  app.post("/api/repos/:repoId/scip", async (req, reply) => {
+    const claims = getSessionFromRequest(req, deps.sessionSecret);
+    if (!claims) return reply.code(401).send({ error: "Unauthorized" });
+    if (!hasRequiredRole(claims, ["owner", "admin"])) {
+      return reply.code(403).send({ error: "Forbidden: admin or owner role required" });
+    }
+    const { repoId } = req.params as { repoId: string };
+    const repo = await deps.store.getRepositoryById(repoId);
+    if (!repo || repo.tenant_id !== claims.tenantId) {
+      return reply.code(404).send({ error: "Repository not found" });
+    }
+    if (!deps.indexerUrl) {
+      return reply.code(503).send({ error: "Graph indexer URL is not configured" });
+    }
+    const body = (req.body || {}) as { scip_base64?: string; index_json?: unknown };
+    const fwd = await fetch(`${deps.indexerUrl.replace(/\/+$/, "")}/internal/graph/scip-upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(deps.indexerToken ? { Authorization: `Bearer ${deps.indexerToken}` } : {}),
+      },
+      body: JSON.stringify({
+        repo_id: repoId,
+        org_id: claims.tenantId,
+        scip_base64: body.scip_base64,
+        index_json: body.index_json,
+      }),
+    });
+    const json = await fwd.json().catch(() => ({ ok: false }));
+    return reply.code(fwd.status).send(json);
   });
 
   app.post("/api/repos/:repoId/reindex", async (req, reply) => {
@@ -342,7 +520,9 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
     await deps.dispatcher.enqueueIndex({
       jobId,
       tenantId: repo.tenant_id,
+      orgId: repo.tenant_id,
       installationId: repo.installation_id,
+      vcsProvider: (repo.vcs_provider as "github" | "gitlab" | "bitbucket" | undefined) || "github",
       repoId: repo.repo_id,
       owner,
       repo: name,
@@ -350,6 +530,7 @@ export function registerDashboardRoutes(app: FastifyInstance, deps: DashboardRou
       defaultBranch: repo.default_branch,
       afterSha: "HEAD",
       mode: "full",
+      settings: repo.settings,
     });
     return reply.code(202).send({ ok: true, jobId });
   });

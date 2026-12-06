@@ -3,8 +3,9 @@
 
 import crypto from "crypto";
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { defaultMetrics } from "@quality/shared";
+import { defaultMetrics, getEmbeddingBackendMode } from "@quality/shared";
 import { GraphStore } from "./graph-store";
+import { parseSCIPBinaryBuffer, parseSCIPIndexJSON, SCIPIndexJSON } from "./scip-runner";
 
 export interface IndexerServerDeps {
   store: GraphStore;
@@ -24,7 +25,7 @@ function checkBearer(req: FastifyRequest, expectedToken?: string): boolean {
 export function buildIndexerApp(deps: IndexerServerDeps): FastifyInstance {
   const app = Fastify({ logger: false });
 
-  app.get("/healthz", async () => ({ ok: true }));
+  app.get("/healthz", async () => ({ ok: true, embeddingMode: getEmbeddingBackendMode() }));
   app.get("/metrics", async (_req, reply) => {
     reply.header("Content-Type", "text/plain; version=0.0.4");
     return defaultMetrics.render();
@@ -56,6 +57,36 @@ export function buildIndexerApp(deps: IndexerServerDeps): FastifyInstance {
     if (!body.repo_id || !body.query) return reply.code(400).send({ error: "repo_id and query are required" });
     const chunks = await deps.store.semanticSearch(body.repo_id, body.query, Math.min(25, Math.max(1, Number(body.top_k || 10))));
     return { chunks };
+  });
+
+  /**
+   * Tier-2 CI SCIP upload endpoint: ingests precomputed `index.scip` (base64 protobuf) or `index.scip.json`.
+   */
+  app.post("/internal/graph/scip-upload", { preHandler: guard }, async (req, reply) => {
+    const body = (req.body || {}) as {
+      repo_id?: string;
+      org_id?: string;
+      scip_base64?: string;
+      index_json?: SCIPIndexJSON;
+    };
+    if (!body.repo_id || (!body.scip_base64 && !body.index_json)) {
+      return reply.code(400).send({ error: "repo_id and either scip_base64 or index_json are required" });
+    }
+    const perFile = body.scip_base64
+      ? parseSCIPBinaryBuffer(Buffer.from(body.scip_base64, "base64"))
+      : parseSCIPIndexJSON(body.index_json!);
+
+    let filesUpdated = 0;
+    let nodesStored = 0;
+    let edgesStored = 0;
+    for (const [filePath, data] of perFile.entries()) {
+      await deps.store.replaceFileIndex(body.repo_id, filePath, data.nodes, data.edges, [], body.org_id);
+      filesUpdated++;
+      nodesStored += data.nodes.length;
+      edgesStored += data.edges.length;
+    }
+    defaultMetrics.inc("quality_scip_uploads_total", "CI SCIP index uploads ingested", { status: "ok" });
+    return { ok: true, filesUpdated, nodesStored, edgesStored };
   });
 
   return app;

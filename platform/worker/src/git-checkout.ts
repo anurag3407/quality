@@ -5,6 +5,7 @@ import { execFile } from "child_process";
 import fs from "fs/promises";
 import path from "path";
 import { promisify } from "util";
+import { acquireMirrorAndClone, buildSafeGitAuthArgs } from "@quality/shared";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,23 +25,17 @@ export interface EphemeralWorkspace {
 
 export interface CheckoutOptions {
   jobId: string;
+  repoId?: string;
   workRoot?: string;
+  mirrorRoot?: string;
   cloneUrl: string;
   token?: string;
+  authUsername?: string;
+  prRef?: string;
   baseRef: string;
   baseSha: string;
   headSha: string;
   prNumber?: number;
-}
-
-function buildGitAuthArgs(cloneUrl: string, token?: string): string[] {
-  const baseArgs = ["-c", "core.hooksPath=/dev/null"];
-  if (!token || !cloneUrl.startsWith("https://")) {
-    return baseArgs;
-  }
-  const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
-  const origin = new URL(cloneUrl).origin;
-  return [...baseArgs, "-c", `http.${origin}/.extraheader=AUTHORIZATION: basic ${basic}`];
 }
 
 async function runGit(args: string[], cwd?: string, env?: NodeJS.ProcessEnv): Promise<string> {
@@ -74,17 +69,32 @@ export async function prepareEphemeralWorkspace(opts: CheckoutOptions): Promise<
   };
 
   try {
-    const authArgs = buildGitAuthArgs(opts.cloneUrl, opts.token);
-    // Partial blobless clone without checking out any files or hooks yet.
-    await execFileAsync(
-      "git",
-      [...authArgs, "clone", "--filter=blob:none", "--no-checkout", opts.cloneUrl, repoDir],
-      {
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-        maxBuffer: 16 * 1024 * 1024,
-        timeout: 120_000,
-      }
-    );
+    const authArgs = buildSafeGitAuthArgs(opts.cloneUrl, opts.token, opts.authUsername || "x-access-token");
+    const effectiveMirrorRoot = opts.mirrorRoot || process.env.GIT_MIRROR_ROOT;
+    if (effectiveMirrorRoot && opts.repoId) {
+      await acquireMirrorAndClone({
+        repoId: opts.repoId,
+        cloneUrl: opts.cloneUrl,
+        token: opts.token,
+        authUsername: opts.authUsername,
+        mirrorRoot: effectiveMirrorRoot,
+        workDir: repoDir,
+        defaultBranch: opts.baseRef,
+        prNumber: opts.prNumber,
+        prRef: opts.prRef,
+      });
+    } else {
+      // Partial blobless clone without checking out any files or hooks yet.
+      await execFileAsync(
+        "git",
+        [...authArgs, "clone", "--filter=blob:none", "--no-checkout", opts.cloneUrl, repoDir],
+        {
+          env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: 120_000,
+        }
+      );
+    }
 
     const fetchTargets = [opts.baseSha, opts.headSha].filter(Boolean);
     if (fetchTargets.length > 0) {
@@ -97,9 +107,13 @@ export async function prepareEphemeralWorkspace(opts: CheckoutOptions): Promise<
           timeout: 120_000,
         }
       ).catch(async () => {
-        // Some servers disallow fetching raw SHAs; fall back to PR ref + baseRef.
+        // Some servers disallow fetching raw SHAs; fall back to PR/MR ref + baseRef.
         const refs = [opts.baseRef];
-        if (opts.prNumber) refs.push(`refs/pull/${opts.prNumber}/head`);
+        if (opts.prRef) {
+          refs.push(opts.prRef);
+        } else if (opts.prNumber) {
+          refs.push(`refs/pull/${opts.prNumber}/head`);
+        }
         await execFileAsync(
           "git",
           [...authArgs, "-C", repoDir, "fetch", "--depth=50", "origin", ...refs],

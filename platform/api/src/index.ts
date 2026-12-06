@@ -31,6 +31,9 @@ async function main(): Promise<void> {
     store,
     dispatcher,
     webhookSecret: process.env.GITHUB_WEBHOOK_SECRET || "",
+    gitlabWebhookSecret: process.env.GITLAB_WEBHOOK_SECRET,
+    bitbucketWebhookSecret: process.env.BITBUCKET_WEBHOOK_SECRET,
+    stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
     appSlug,
     masterKey: process.env.QUALITY_MASTER_KEY || "",
     sessionSecret: process.env.SESSION_SECRET || "dev-session-secret",
@@ -38,6 +41,8 @@ async function main(): Promise<void> {
     oauthClientSecret: process.env.GITHUB_OAUTH_CLIENT_SECRET,
     githubAppInstallUrl: process.env.GITHUB_APP_INSTALL_URL,
     webBaseUrl: process.env.WEB_BASE_URL,
+    indexerUrl: process.env.INDEXER_URL,
+    indexerToken: process.env.INTERNAL_SERVICE_TOKEN,
     fetchPullRequestDetails: async (installationId, owner, repo, prNumber) => {
       const octokit = await getOctokit(installationId);
       const { data } = await octokit.rest.pulls.get({ owner, repo, pull_number: prNumber });

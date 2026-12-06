@@ -15,6 +15,7 @@ import {
 } from "@quality/shared";
 import { mintInstallationToken } from "./github-auth";
 import { createBYOKChatClient, SimpleLLMClient } from "./llm-helper";
+import { createVCSAdapter } from "./vcs/factory";
 
 export interface CommentFeedbackRecord {
   id: string;
@@ -141,6 +142,7 @@ export interface FeedbackWorkerDeps {
   mintToken?: (installationId: number) => Promise<string>;
   createGitHubClient?: (token: string) => FeedbackGitHubClient;
   createLLMClient?: (creds: BYOKCredentials) => SimpleLLMClient;
+  fetchImpl?: typeof fetch;
 }
 
 const OCR_MARKER_RE = /<!--\s*ocr-\d+-\d+-[a-f0-9]+\s*-->/;
@@ -185,6 +187,50 @@ export async function processFeedbackSyncJob(
   payload: FeedbackSyncJobPayload,
   deps: FeedbackWorkerDeps
 ): Promise<{ processed: number; candidatesCreated: number }> {
+  const store = deps.feedbackStore || (deps.pool ? new PostgresFeedbackStore(deps.pool) : undefined);
+  if (!store) {
+    return { processed: 0, candidatesCreated: 0 };
+  }
+
+  const provider = payload.vcsProvider || "github";
+  if (provider !== "github") {
+    const adapter = createVCSAdapter({
+      vcsProvider: provider,
+      tenantId: payload.tenantId,
+      installationId: payload.installationId,
+      settings: payload.settings,
+      masterKey: deps.masterKey,
+      appId: deps.appId,
+      privateKey: deps.privateKey,
+      appSlug: deps.appSlug,
+      fetchImpl: deps.fetchImpl,
+    });
+    const vcsItems = await adapter.collectFeedbackSignals(payload.fullName, payload.prNumber, deps.appSlug);
+    for (const item of vcsItems) {
+      const mergedWithoutFix = Boolean(payload.merged && !item.resolvedByHuman);
+      const signalScore =
+        item.reactionsPlus * 1.0 -
+        item.reactionsMinus * 2.0 -
+        (mergedWithoutFix && item.resolvedByHuman ? 1.5 : 0);
+      await store.upsertFeedback({
+        id: `fb-${payload.repoId}-${item.commentId}`,
+        repoId: payload.repoId,
+        orgId: payload.tenantId,
+        prNumber: payload.prNumber,
+        githubCommentId: item.commentId,
+        path: item.path,
+        commentExcerpt: cleanCommentExcerpt(item.body),
+        reactionsPlus: item.reactionsPlus,
+        reactionsMinus: item.reactionsMinus,
+        resolvedByHuman: item.resolvedByHuman,
+        mergedWithoutFix,
+        fixedInPr: false,
+        signalScore,
+      });
+    }
+    return { processed: vcsItems.length, candidatesCreated: 0 };
+  }
+
   const token = deps.mintToken
     ? await deps.mintToken(payload.installationId)
     : await mintInstallationToken({ appId: deps.appId, privateKey: deps.privateKey }, payload.installationId);
@@ -192,11 +238,6 @@ export async function processFeedbackSyncJob(
   const gh: FeedbackGitHubClient = deps.createGitHubClient
     ? deps.createGitHubClient(token)
     : (new Octokit({ auth: token }) as unknown as FeedbackGitHubClient);
-
-  const store = deps.feedbackStore || (deps.pool ? new PostgresFeedbackStore(deps.pool) : undefined);
-  if (!store) {
-    return { processed: 0, candidatesCreated: 0 };
-  }
 
   const commentsRes = await gh.rest.pulls.listReviewComments({
     owner: payload.owner,

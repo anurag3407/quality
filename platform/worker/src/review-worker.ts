@@ -12,7 +12,7 @@ import {
   ReviewJobPayload,
   RepositorySettings,
 } from "@quality/shared";
-import { completeCheckRun, ReviewCommentSummary, startCheckRun } from "./check-run";
+import { completeCheckRun, evaluateMergeGate, ReviewCommentSummary, startCheckRun } from "./check-run";
 import { buildAndWriteContextFile } from "./context-builder";
 import { prepareEphemeralWorkspace, EphemeralWorkspace } from "./git-checkout";
 import { createOctokitAdapter, mintInstallationToken, PosterGitHubClient } from "./github-auth";
@@ -20,6 +20,8 @@ import { fetchIssueTrackerContext, writeBackgroundFileIfAny } from "./issue-trac
 import { postReviewCommentsPoster, resolvePRCheckpoint } from "./checkpoint";
 import { runQualityBinary, QualityRunResult } from "./quality-runner";
 import { runDeterministicSAST } from "./sast";
+import { createVCSAdapter } from "./vcs/factory";
+import { VCSAdapter } from "./vcs/types";
 
 export interface WorkerRuntimeDeps {
   pool?: Pool;
@@ -38,6 +40,7 @@ export interface WorkerRuntimeDeps {
   cloneUrlForRepo?: (fullName: string) => string;
   runQuality?: typeof runQualityBinary;
   runSAST?: typeof runDeterministicSAST;
+  fetchImpl?: typeof fetch;
 }
 
 export interface ReviewJobOutcome {
@@ -92,26 +95,58 @@ export async function processReviewJob(
 
   let workspace: EphemeralWorkspace | undefined;
   try {
-    const token = deps.mintToken
-      ? await deps.mintToken(payload.installationId)
-      : await mintInstallationToken(
-          { appId: deps.appId, privateKey: deps.privateKey, appSlug: deps.appSlug },
-          payload.installationId
-        );
+    const provider = payload.vcsProvider || "github";
+    const isGitHub = provider === "github";
 
-    const github = deps.createGitHubClient
-      ? deps.createGitHubClient(token)
-      : createOctokitAdapter(token, deps.appSlug).github;
+    let token: string | undefined;
+    let github: PosterGitHubClient | undefined;
+    let vcsAdapter: VCSAdapter | undefined;
+    let cloneUrl: string;
+    let authUsername = "x-access-token";
+    let prRef: string | undefined;
 
-    const cloneUrl = deps.cloneUrlForRepo
-      ? deps.cloneUrlForRepo(payload.fullName)
-      : `https://github.com/${payload.fullName}.git`;
+    if (isGitHub) {
+      token = deps.mintToken
+        ? await deps.mintToken(payload.installationId)
+        : await mintInstallationToken(
+            { appId: deps.appId, privateKey: deps.privateKey, appSlug: deps.appSlug },
+            payload.installationId
+          );
+
+      github = deps.createGitHubClient
+        ? deps.createGitHubClient(token)
+        : createOctokitAdapter(token, deps.appSlug).github;
+
+      cloneUrl = deps.cloneUrlForRepo
+        ? deps.cloneUrlForRepo(payload.fullName)
+        : `https://github.com/${payload.fullName}.git`;
+    } else {
+      vcsAdapter = createVCSAdapter({
+        vcsProvider: provider,
+        tenantId: payload.tenantId,
+        installationId: payload.installationId,
+        settings: payload.settings,
+        masterKey: deps.masterKey,
+        appId: deps.appId,
+        privateKey: deps.privateKey,
+        appSlug: deps.appSlug,
+        fetchImpl: deps.fetchImpl,
+      });
+      const cloneSpec = await vcsAdapter.resolveCloneSpec(payload.fullName, payload.prNumber);
+      cloneUrl = deps.cloneUrlForRepo ? deps.cloneUrlForRepo(payload.fullName) : cloneSpec.cloneUrl;
+      token = cloneSpec.token;
+      authUsername = cloneSpec.authUsername || authUsername;
+      prRef = cloneSpec.prRef;
+    }
 
     workspace = await prepareEphemeralWorkspace({
       jobId: payload.jobId,
+      repoId: payload.repoId,
       workRoot: deps.workRoot,
       cloneUrl,
       token,
+      authUsername,
+      prRef,
       baseRef: payload.baseRef,
       baseSha: payload.baseSha,
       headSha: payload.headSha,
@@ -127,19 +162,42 @@ export async function processReviewJob(
       rules: payload.settings.custom_rules || null,
     });
 
-    const checkpoint = await resolvePRCheckpoint({
-      github,
-      owner: payload.owner,
-      repo: payload.repo,
-      repoDir: workspace.repoDir,
-      prNumber: payload.prNumber,
-      baseRef: payload.baseRef,
-      mergeBase: workspace.mergeBase,
-      headSha: workspace.headSha,
-      appSlug: deps.appSlug,
-      fingerprintInput,
-      enabled: checkpointEnabled,
-    });
+    const checkpoint = isGitHub && github
+      ? await resolvePRCheckpoint({
+          github,
+          owner: payload.owner,
+          repo: payload.repo,
+          repoDir: workspace.repoDir,
+          prNumber: payload.prNumber,
+          baseRef: payload.baseRef,
+          mergeBase: workspace.mergeBase,
+          headSha: workspace.headSha,
+          appSlug: deps.appSlug,
+          fingerprintInput,
+          enabled: checkpointEnabled,
+        })
+      : vcsAdapter && checkpointEnabled
+      ? await (async () => {
+          const st = await vcsAdapter.readCheckpoint(payload.fullName, payload.prNumber, workspace.headSha, fingerprintInput);
+          return {
+            mode: st.lastReviewedSha ? "checkpoint" : "full",
+            reason: st.noop ? "same_head_noop" : st.lastReviewedSha ? "incremental_head" : "initial",
+            from: st.lastReviewedSha && !st.noop ? st.lastReviewedSha : workspace.mergeBase,
+            to: workspace.headSha,
+            carry: "",
+            fingerprint: st.fingerprint,
+            noop: st.noop,
+          };
+        })()
+      : {
+          mode: "full",
+          reason: "disabled",
+          from: workspace.mergeBase,
+          to: workspace.headSha,
+          carry: "",
+          fingerprint: "",
+          noop: false,
+        };
 
     const outputs: Record<string, string> = {};
     const core = {
@@ -159,16 +217,18 @@ export async function processReviewJob(
     };
 
     if (checkpoint.noop) {
-      await postReviewCommentsPoster({
-        github,
-        context,
-        core,
-        fs,
-        prNumber: payload.prNumber,
-        checkpointEnabled,
-        checkpointNoop: true,
-        appSlug: deps.appSlug,
-      });
+      if (isGitHub && github) {
+        await postReviewCommentsPoster({
+          github,
+          context,
+          core,
+          fs,
+          prNumber: payload.prNumber,
+          checkpointEnabled,
+          checkpointNoop: true,
+          appSlug: deps.appSlug,
+        });
+      }
       if (deps.pool) {
         await deps.pool.query(
           `UPDATE review_jobs SET status = 'completed', finished_at = NOW() WHERE id = $1`,
@@ -191,11 +251,24 @@ export async function processReviewJob(
         })
       : [];
 
-    const checkRunId = await startCheckRun(github, {
-      owner: payload.owner,
-      repo: payload.repo,
-      headSha: workspace.headSha,
-    });
+    const checkRunId =
+      isGitHub && github
+        ? await startCheckRun(github, {
+            owner: payload.owner,
+            repo: payload.repo,
+            headSha: workspace.headSha,
+          })
+        : undefined;
+    const vcsStatusId = !isGitHub && vcsAdapter
+      ? await vcsAdapter
+          .startCheck({
+            fullName: payload.fullName,
+            headSha: workspace.headSha,
+            state: "running",
+            summary: "quality AI review in progress",
+          })
+          .catch(() => undefined)
+      : undefined;
 
     const ticketBg = await fetchIssueTrackerContext(payload, deps.masterKey).catch(() => "");
     const backgroundFilePath = await writeBackgroundFileIfAny(workspace.jobDir, ticketBg);
@@ -231,52 +304,89 @@ export async function processReviewJob(
       backgroundFilePath,
     });
 
-    await postReviewCommentsPoster({
-      github,
-      context,
-      core,
-      fs,
-      prNumber: payload.prNumber,
-      resultPath: workspace.resultPath,
-      stderrPath: workspace.stderrPath,
-      reviewExitCode: runResult.exitCode,
-      stickySummary: true,
-      incremental: payload.settings.incremental !== false,
-      routeSeverityBelow: payload.settings.route_severity_below || "",
-      routeCategories: payload.settings.route_categories || "",
-      checkpointEnabled,
-      checkpointCarry: checkpoint.carry,
-      checkpointBaseRef: payload.baseRef,
-      checkpointMergeBase: workspace.mergeBase,
-      checkpointFingerprint: checkpoint.fingerprint,
-      checkpointNoop: false,
-      rangeMode: checkpoint.mode,
-      rangeFrom: checkpoint.from,
-      rangeTo: checkpoint.to,
-      resolveOutdated: payload.settings.resolve_outdated || "true",
-      appSlug: deps.appSlug,
-      includeWalkthrough: true,
-    });
+    const parsedComments = (runResult.rawJson?.comments || []) as ReviewCommentSummary[];
+
+    if (isGitHub && github) {
+      await postReviewCommentsPoster({
+        github,
+        context,
+        core,
+        fs,
+        prNumber: payload.prNumber,
+        resultPath: workspace.resultPath,
+        stderrPath: workspace.stderrPath,
+        reviewExitCode: runResult.exitCode,
+        stickySummary: true,
+        incremental: payload.settings.incremental !== false,
+        routeSeverityBelow: payload.settings.route_severity_below || "",
+        routeCategories: payload.settings.route_categories || "",
+        checkpointEnabled,
+        checkpointCarry: checkpoint.carry,
+        checkpointBaseRef: payload.baseRef,
+        checkpointMergeBase: workspace.mergeBase,
+        checkpointFingerprint: checkpoint.fingerprint,
+        checkpointNoop: false,
+        rangeMode: checkpoint.mode,
+        rangeFrom: checkpoint.from,
+        rangeTo: checkpoint.to,
+        resolveOutdated: payload.settings.resolve_outdated || "true",
+        appSlug: deps.appSlug,
+        includeWalkthrough: true,
+      });
+    } else if (vcsAdapter) {
+      const rawWt = runResult.rawJson?.walkthrough;
+      const published = await vcsAdapter.publishReview({
+        owner: payload.owner,
+        repo: payload.repo,
+        fullName: payload.fullName,
+        prNumber: payload.prNumber,
+        baseSha: workspace.mergeBase,
+        headSha: workspace.headSha,
+        fingerprint: checkpoint.fingerprint,
+        summaryText: rawWt?.summary || "",
+        walkthrough: rawWt ? { summary: rawWt.summary || "", diagram: rawWt.diagram, files: rawWt.files } : undefined,
+        comments: parsedComments,
+        resolveOutdated: payload.settings.resolve_outdated !== "false",
+        appSlug: deps.appSlug,
+      });
+      outputs.comments_inline = String(published.commentsPosted);
+      outputs.summary_comment_url = published.summaryUrl;
+      outputs.checkpoint_after = workspace.headSha;
+    }
 
     const tokensUsed = Number(runResult.rawJson?.summary?.total_tokens || 0);
     const commentsPosted = Number(outputs.comments_inline || 0);
     const summaryUrl = outputs.summary_comment_url || "";
     const checkpointAfter = outputs.checkpoint_after || "";
-    const parsedComments = (runResult.rawJson?.comments || []) as ReviewCommentSummary[];
 
-    await completeCheckRun(github, {
-      owner: payload.owner,
-      repo: payload.repo,
-      checkRunId,
-      comments: parsedComments,
-      sastFindings,
-      mergeGate: payload.settings.merge_gate,
-      summaryUrl,
-      failed: runResult.exitCode !== 0,
-    });
+    if (isGitHub && github) {
+      await completeCheckRun(github, {
+        owner: payload.owner,
+        repo: payload.repo,
+        checkRunId: checkRunId ?? null,
+        comments: parsedComments,
+        sastFindings,
+        mergeGate: payload.settings.merge_gate,
+        summaryUrl,
+        failed: runResult.exitCode !== 0,
+      });
+    } else if (vcsAdapter) {
+      const gate = evaluateMergeGate(parsedComments, sastFindings, payload.settings.merge_gate);
+      await vcsAdapter
+        .completeCheck(vcsStatusId, {
+          fullName: payload.fullName,
+          headSha: workspace.headSha,
+          state: runResult.exitCode !== 0 || gate.conclusion !== "success" ? "failure" : "success",
+          summary: gate.reason,
+          url: summaryUrl,
+          blockedCount: gate.counts.critical + gate.counts.high,
+        })
+        .catch(() => undefined);
+    }
 
     defaultMetrics.inc("quality_reviews_total", "Total PR reviews processed", {
       status: runResult.exitCode === 0 ? "completed" : "failed",
+      provider,
     });
     if (tokensUsed > 0) {
       defaultMetrics.inc("quality_review_tokens_total", "Total LLM tokens consumed by PR reviews", {}, tokensUsed);
@@ -293,6 +403,11 @@ export async function processReviewJob(
         await deps.pool.query(
           `UPDATE tenants SET tokens_used_this_month = tokens_used_this_month + $2, updated_at = NOW() WHERE id = $1`,
           [payload.tenantId, tokensUsed]
+        );
+        await deps.pool.query(
+          `INSERT INTO usage_ledger (id, tenant_id, repo_id, job_id, tokens_used, cost_micros)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [`usg-${payload.jobId}`, payload.tenantId, payload.repoId, payload.jobId, tokensUsed, Math.round(tokensUsed * 2)]
         );
       }
     }

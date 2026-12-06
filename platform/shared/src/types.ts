@@ -29,9 +29,17 @@ export interface RepositorySettings {
   incremental?: boolean;
   sast_enabled?: boolean;
   linters?: string[];
+  verify_command?: string;
+  verify_timeout_seconds?: number;
   max_tokens_budget?: number;
   timeout_minutes?: number;
   custom_rules?: unknown;
+  vcs_auth?: {
+    base_url?: string;
+    encrypted_token?: string;
+    token_type?: "github_app" | "gitlab_pat" | "gitlab_oauth" | "bitbucket_token";
+    webhook_secret_encrypted?: string;
+  };
   merge_gate?: {
     block_on_severity?: "critical" | "high" | "none";
     require_sast_pass?: boolean;
@@ -86,6 +94,7 @@ export interface ThreadReplyJobPayload {
   headRepoFullName?: string;
   prNumber: number;
   commentId: number;
+  discussionId?: string;
   inReplyToId?: number;
   threadRootId?: number;
   path: string;
@@ -104,6 +113,7 @@ export interface FeedbackSyncJobPayload {
   jobId: string;
   tenantId: string;
   installationId: number;
+  vcsProvider?: VCSProviderKind;
   repoId: string;
   owner: string;
   repo: string;
@@ -117,7 +127,9 @@ export interface FeedbackSyncJobPayload {
 export interface IndexJobPayload {
   jobId: string;
   tenantId: string;
+  orgId?: string;
   installationId: number;
+  vcsProvider?: VCSProviderKind;
   repoId: string;
   owner: string;
   repo: string;
@@ -126,6 +138,7 @@ export interface IndexJobPayload {
   beforeSha?: string;
   afterSha: string;
   mode: "full" | "incremental";
+  settings?: RepositorySettings;
 }
 
 export interface BlastRadiusItem {

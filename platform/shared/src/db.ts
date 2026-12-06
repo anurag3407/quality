@@ -110,12 +110,14 @@ CREATE TABLE IF NOT EXISTS code_chunks (
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
   content TEXT NOT NULL,
-  embedding vector(1536) NOT NULL,
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  embedding vector(1024) NOT NULL,
   search_tsv tsvector GENERATED ALWAYS AS (
     to_tsvector('simple', coalesce(file_path, '') || ' ' || coalesce(symbol_name, '') || ' ' || content)
   ) STORED,
   UNIQUE (repo_id, file_path, start_line, end_line)
 );
+ALTER TABLE code_chunks ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_code_chunks_repo ON code_chunks (repo_id, file_path);
 CREATE INDEX IF NOT EXISTS idx_code_chunks_tsv ON code_chunks USING GIN (search_tsv);
 CREATE INDEX IF NOT EXISTS idx_code_chunks_hnsw ON code_chunks USING hnsw (embedding vector_cosine_ops);
@@ -130,7 +132,7 @@ CREATE TABLE IF NOT EXISTS team_memories (
   source_pr INTEGER,
   source_comment_id BIGINT,
   confidence REAL NOT NULL DEFAULT 0.9,
-  embedding vector(1536) NOT NULL,
+  embedding vector(1024) NOT NULL,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -169,6 +171,45 @@ CREATE TABLE IF NOT EXISTS audit_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_audit_events_tenant ON audit_events (tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  github_user_id BIGINT UNIQUE,
+  login TEXT NOT NULL UNIQUE,
+  email TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS org_memberships (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (tenant_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  tenant_id TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+  stripe_customer_id TEXT,
+  stripe_subscription_id TEXT,
+  plan TEXT NOT NULL DEFAULT 'free',
+  status TEXT NOT NULL DEFAULT 'active',
+  seat_limit INTEGER NOT NULL DEFAULT 5,
+  monthly_token_limit BIGINT NOT NULL DEFAULT 5000000,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  repo_id TEXT REFERENCES repositories(repo_id) ON DELETE SET NULL,
+  job_id TEXT NOT NULL,
+  tokens_used BIGINT NOT NULL DEFAULT 0,
+  cost_micros BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_tenant ON usage_ledger (tenant_id, created_at DESC);
 `;
 
 export function createPool(connectionString = process.env.DATABASE_URL): Pool {

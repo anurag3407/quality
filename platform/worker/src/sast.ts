@@ -3,7 +3,7 @@
 
 import { execFile } from "child_process";
 import path from "path";
-import { SASTFinding } from "@quality/shared";
+import { defaultMetrics, SASTFinding } from "@quality/shared";
 import { promisify } from "util";
 
 const execFileAsync = promisify(execFile);
@@ -15,7 +15,10 @@ export type CommandRunner = (
   timeoutMs: number
 ) => Promise<{ stdout: string; stderr: string }>;
 
+export type SASTSandboxMode = "direct" | "nsjail" | "docker" | "docker_gvisor";
+
 export interface SASTRunOptions {
+  sandboxMode?: SASTSandboxMode;
   sandboxImage?: string;
   enabledLinters?: string[];
   execCommand?: CommandRunner;
@@ -30,46 +33,46 @@ const defaultExec: CommandRunner = async (cmd, args, cwd, timeoutMs) => {
   return { stdout: res.stdout || "", stderr: res.stderr || "" };
 };
 
-async function runToolCommand(
-  repoDir: string,
-  toolCmd: string,
-  toolArgs: string[],
-  timeoutMs: number,
-  opts?: SASTRunOptions
-): Promise<string> {
-  const runner = opts?.execCommand || defaultExec;
-  const sandboxImage = opts?.sandboxImage || process.env.SANDBOX_LINTER_IMAGE;
-  if (sandboxImage) {
-    const dockerArgs = [
-      "run",
-      "--rm",
-      "--network=none",
-      "--read-only",
-      "--cap-drop=ALL",
-      "--security-opt=no-new-privileges",
-      "--memory=1g",
-      "--cpus=1",
-      "-v",
-      `${repoDir}:/workspace:ro`,
-      "-w",
-      "/workspace",
-      sandboxImage,
-      toolCmd,
-      ...toolArgs,
-    ];
-    const { stdout } = await runner("docker", dockerArgs, repoDir, timeoutMs);
-    return stdout;
-  }
-  const { stdout } = await runner(toolCmd, toolArgs, repoDir, timeoutMs);
-  return stdout;
+export function buildNsjailArgs(repoDir: string, toolCmd: string, toolArgs: string[]): string[] {
+  return [
+    "--quiet",
+    "--mode",
+    "o",
+    "--chroot",
+    "/",
+    "--disable_clone_newnet=false",
+    "--rlimit_as",
+    "1024",
+    "--time_limit",
+    "60",
+    "--bindmount_ro",
+    `${repoDir}:/workspace`,
+    "--tmpfsmount",
+    "/tmp",
+    "--cwd",
+    "/workspace",
+    "--",
+    toolCmd,
+    ...toolArgs,
+  ];
 }
 
-export function buildSandboxDockerArgs(repoDir: string, image: string, toolCmd: string, toolArgs: string[]): string[] {
+export function buildSandboxDockerArgs(
+  repoDir: string,
+  image: string,
+  toolCmd: string,
+  toolArgs: string[],
+  gvisor = false
+): string[] {
   return [
     "run",
     "--rm",
+    ...(gvisor ? ["--runtime=runsc"] : []),
     "--network=none",
     "--read-only",
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=256m",
+    "--pids-limit=256",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
     "--memory=1g",
@@ -82,6 +85,60 @@ export function buildSandboxDockerArgs(repoDir: string, image: string, toolCmd: 
     toolCmd,
     ...toolArgs,
   ];
+}
+
+export const SUPPORTED_LINTERS = [
+  "semgrep",
+  "gitleaks",
+  "trivy",
+  "ruff",
+  "golangci-lint",
+  "biome",
+  "actionlint",
+  "shellcheck",
+] as const;
+
+export async function probeAvailableLinters(
+  runner: CommandRunner = defaultExec
+): Promise<{ available: string[]; missing: string[] }> {
+  const available: string[] = [];
+  const missing: string[] = [];
+  for (const linter of SUPPORTED_LINTERS) {
+    try {
+      await runner(linter, ["--version"], process.cwd(), 5000);
+      available.push(linter);
+      defaultMetrics.setGauge("quality_linter_available", "Whether deterministic SAST linter is installed", { linter }, 1);
+    } catch {
+      missing.push(linter);
+      defaultMetrics.setGauge("quality_linter_available", "Whether deterministic SAST linter is installed", { linter }, 0);
+    }
+  }
+  return { available, missing };
+}
+
+async function runToolCommand(
+  repoDir: string,
+  toolCmd: string,
+  toolArgs: string[],
+  timeoutMs: number,
+  opts?: SASTRunOptions
+): Promise<string> {
+  const runner = opts?.execCommand || defaultExec;
+  const sandboxMode = (opts?.sandboxMode || (process.env.SAST_SANDBOX_MODE as SASTSandboxMode | undefined) || "direct");
+  const sandboxImage = opts?.sandboxImage || process.env.SANDBOX_LINTER_IMAGE;
+
+  if (sandboxMode === "nsjail") {
+    const { stdout } = await runner("nsjail", buildNsjailArgs(repoDir, toolCmd, toolArgs), repoDir, timeoutMs);
+    return stdout;
+  }
+  if (sandboxImage || sandboxMode === "docker" || sandboxMode === "docker_gvisor") {
+    const image = sandboxImage || "quality-linters:latest";
+    const dockerArgs = buildSandboxDockerArgs(repoDir, image, toolCmd, toolArgs, sandboxMode === "docker_gvisor");
+    const { stdout } = await runner("docker", dockerArgs, repoDir, timeoutMs);
+    return stdout;
+  }
+  const { stdout } = await runner(toolCmd, toolArgs, repoDir, timeoutMs);
+  return stdout;
 }
 
 function isEnabled(name: string, opts?: SASTRunOptions): boolean {

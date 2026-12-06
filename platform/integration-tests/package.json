@@ -1,0 +1,22 @@
+{
+  "name": "@quality/integration-tests",
+  "version": "0.1.0",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@quality/api": "0.1.0",
+    "@quality/indexer": "0.1.0",
+    "@quality/shared": "0.1.0",
+    "@quality/worker": "0.1.0",
+    "bullmq": "^5.30.1",
+    "ioredis": "^5.4.1",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.2"
+  }
+}

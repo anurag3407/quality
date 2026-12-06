@@ -7,10 +7,14 @@
     "worker",
     "api",
     "indexer",
-    "web"
+    "web",
+    "eval",
+    "integration-tests"
   ],
   "scripts": {
     "build": "npm run build --workspaces --if-present",
+    "eval": "npm run eval --workspace=eval",
+    "test:integration": "npm test --workspace=integration-tests",
     "test": "npm run test --workspaces --if-present"
   }
 }

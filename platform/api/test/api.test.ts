@@ -18,10 +18,13 @@ import {
   AuditEventRow,
   CommentFeedbackRow,
   ControlPlaneStore,
+  OrgMemberRow,
   RepositoryRow,
   ReviewJobRow,
+  SubscriptionRow,
   TeamMemoryRow,
   TenantRow,
+  UsageLedgerRow,
 } from "../src/store";
 
 class InMemoryStore implements ControlPlaneStore {
@@ -32,6 +35,9 @@ class InMemoryStore implements ControlPlaneStore {
   memories = new Map<string, TeamMemoryRow>();
   feedback: CommentFeedbackRow[] = [];
   audits: AuditEventRow[] = [];
+  members = new Map<string, OrgMemberRow[]>();
+  subscriptions = new Map<string, SubscriptionRow>();
+  usageLedger = new Map<string, UsageLedgerRow[]>();
 
   async syncInstallation(input: {
     installationId: number;
@@ -223,6 +229,68 @@ class InMemoryStore implements ControlPlaneStore {
   }
   async listAuditEvents(tenantId: string) {
     return this.audits.filter((a) => a.tenant_id === tenantId);
+  }
+  async upsertOrgMembership(input: { tenantId: string; userLogin: string; githubUserId?: number; role: any }) {
+    const list = this.members.get(input.tenantId) || [];
+    const existing = list.find((m) => m.login === input.userLogin);
+    if (existing) {
+      existing.role = input.role;
+      return existing;
+    }
+    const row: OrgMemberRow = {
+      tenant_id: input.tenantId,
+      user_id: `usr-${input.userLogin}`,
+      login: input.userLogin,
+      role: input.role,
+      created_at: new Date().toISOString(),
+    };
+    list.push(row);
+    this.members.set(input.tenantId, list);
+    return row;
+  }
+  async listOrgMembers(tenantId: string) {
+    return this.members.get(tenantId) || [];
+  }
+  async connectVcsRepository(input: any) {
+    const repoId = input.externalId || `${input.vcsProvider}-${this.repos.size + 1}`;
+    const row: RepositoryRow = {
+      repo_id: repoId,
+      tenant_id: input.tenantId,
+      installation_id: -1,
+      vcs_provider: input.vcsProvider,
+      full_name: input.fullName,
+      default_branch: input.defaultBranch || "main",
+      enabled: true,
+      settings: input.settings || {},
+      last_indexed_sha: null,
+    };
+    this.repos.set(repoId, row);
+    return row;
+  }
+  async upsertSubscription(input: any) {
+    const row: SubscriptionRow = {
+      tenant_id: input.tenantId,
+      stripe_customer_id: input.stripeCustomerId || null,
+      stripe_subscription_id: input.stripeSubscriptionId || null,
+      plan: input.plan,
+      status: input.status,
+      seat_limit: input.seatLimit,
+      monthly_token_limit: input.monthlyTokenLimit,
+      updated_at: new Date().toISOString(),
+    };
+    this.subscriptions.set(input.tenantId, row);
+    const t = this.tenants.get(input.tenantId);
+    if (t) {
+      t.plan = input.plan;
+      t.monthly_token_limit = input.monthlyTokenLimit;
+    }
+    return row;
+  }
+  async getSubscription(tenantId: string) {
+    return this.subscriptions.get(tenantId) || null;
+  }
+  async listUsageLedger(tenantId: string) {
+    return this.usageLedger.get(tenantId) || [];
   }
 }
 
@@ -589,4 +657,81 @@ test("API webhooks enforce HMAC, sync installations, supersede PR jobs, gate com
   const metricsRes = await app.inject({ method: "GET", url: "/metrics" });
   assert.equal(metricsRes.statusCode, 200);
   assert.ok(metricsRes.body.includes("quality_webhooks_accepted_total"));
+
+  // 10. Org RBAC + Stripe billing webhook + Connect GitLab VCS repository
+  const memberToken = signSessionToken(
+    { tenantId: "gh-1001", login: "viewer-user", role: "member", exp: Date.now() + 60_000 },
+    sessionSecret
+  );
+  const deniedPatch = await app.inject({
+    method: "PATCH",
+    url: "/api/repos/777",
+    headers: { authorization: `Bearer ${memberToken}`, "content-type": "application/json" },
+    payload: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(deniedPatch.statusCode, 403);
+
+  const deniedAudit = await app.inject({
+    method: "GET",
+    url: "/api/audit",
+    headers: { authorization: `Bearer ${memberToken}` },
+  });
+  assert.equal(deniedAudit.statusCode, 403);
+
+  const addMemberRes = await app.inject({
+    method: "POST",
+    url: "/api/org/members",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    payload: JSON.stringify({ login: "dev2", role: "admin" }),
+  });
+  assert.equal(addMemberRes.statusCode, 201);
+  assert.equal(addMemberRes.json().member.role, "admin");
+
+  const connectVcsRes = await app.inject({
+    method: "POST",
+    url: "/api/repos/connect-vcs",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    payload: JSON.stringify({
+      vcs_provider: "gitlab",
+      full_name: "acme/gitlab-api",
+      default_branch: "main",
+      base_url: "https://gitlab.acme.internal",
+      token: "glpat-super-secret",
+    }),
+  });
+  assert.equal(connectVcsRes.statusCode, 201);
+  assert.equal(connectVcsRes.json().repository.settings.vcs_auth.has_vcs_token, true);
+  assert.equal(connectVcsRes.json().repository.settings.vcs_auth.encrypted_token, undefined);
+
+  const stripePayload = JSON.stringify({
+    type: "checkout.session.completed",
+    data: {
+      object: {
+        id: "cs_test_1",
+        customer: "cus_123",
+        subscription: "sub_456",
+        status: "active",
+        metadata: { tenant_id: "gh-1001", plan: "pro" },
+      },
+    },
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  const stripeSig = crypto.createHmac("sha256", webhookSecret).update(`${ts}.${stripePayload}`).digest("hex");
+  const stripeRes = await app.inject({
+    method: "POST",
+    url: "/webhooks/stripe",
+    headers: { "content-type": "application/json", "stripe-signature": `t=${ts},v1=${stripeSig}` },
+    payload: stripePayload,
+  });
+  assert.equal(stripeRes.statusCode, 200);
+  assert.equal(stripeRes.json().plan, "pro");
+
+  const billingRes = await app.inject({
+    method: "GET",
+    url: "/api/billing",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(billingRes.statusCode, 200);
+  assert.equal(billingRes.json().tenant.monthly_token_limit, 50_000_000);
+  assert.equal(billingRes.json().subscription.plan, "pro");
 });

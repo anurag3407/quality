@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 alibaba/open-code-review Contributors
 
+import { execFile } from "child_process";
+import fs from "fs/promises";
+import os from "os";
 import path from "path";
+import { promisify } from "util";
 import { Octokit } from "@octokit/rest";
 import { BYOKCredentials, decryptSecret, defaultMetrics, ThreadReplyJobPayload } from "@quality/shared";
 import { fetchBlastRadius } from "./context-builder";
@@ -14,6 +18,10 @@ import {
   PostgresMemoryStore,
 } from "./memory-extractor";
 import { Pool } from "pg";
+import { createVCSAdapter } from "./vcs/factory";
+import { VCSCommitFile } from "./vcs/types";
+
+const execFileAsync = promisify(execFile);
 
 const ALLOWED_MEMORY_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
@@ -30,12 +38,15 @@ export interface ThreadWorkerDeps {
   masterKey: string;
   appId: string;
   privateKey: string;
+  appSlug?: string;
   indexerUrl?: string;
   indexerToken?: string;
   defaultLLM?: BYOKCredentials;
   mintToken?: (installationId: number) => Promise<string>;
   createGitHubClient?: (token: string) => ThreadGitHubClient;
   createLLMClient?: (creds: BYOKCredentials) => SimpleLLMClient;
+  fetchImpl?: typeof fetch;
+  runVerifyCommand?: (cmd: string, workDir: string) => Promise<{ ok: boolean; output: string }>;
 }
 
 function resolveThreadLLM(payload: ThreadReplyJobPayload, masterKey: string, fallback?: BYOKCredentials): BYOKCredentials | null {
@@ -108,6 +119,49 @@ function suggestTestFilePath(sourcePath: string): string {
   return `${base}.test${ext || ".ts"}`;
 }
 
+async function defaultVerifyCommand(cmd: string, workDir: string): Promise<{ ok: boolean; output: string }> {
+  // Split basic command arguments safely without spawning an unconstrained shell when possible,
+  // or run under /bin/sh with scrubbed env (`env -i`) and strict timeout.
+  try {
+    const { stdout, stderr } = await execFileAsync("/bin/sh", ["-lc", cmd], {
+      cwd: workDir,
+      env: {
+        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+        HOME: workDir,
+        LC_ALL: "C",
+      },
+      timeout: 60_000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return { ok: true, output: `${stdout}\n${stderr}`.trim().slice(0, 1200) };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return { ok: false, output: `${e.stdout || ""}\n${e.stderr || e.message || ""}`.trim().slice(0, 1200) };
+  }
+}
+
+async function verifyPatchedFilesIfConfigured(
+  verifyCmd: string | undefined,
+  files: VCSCommitFile[],
+  runVerify: (cmd: string, workDir: string) => Promise<{ ok: boolean; output: string }>
+): Promise<{ ok: boolean; output: string }> {
+  if (!verifyCmd || !verifyCmd.trim()) return { ok: true, output: "" };
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "quality-verify-"));
+  try {
+    for (const f of files) {
+      if (!isSafeRepoRelativePath(f.path)) continue;
+      const dst = path.join(tmpDir, f.path);
+      await fs.mkdir(path.dirname(dst), { recursive: true });
+      if (!f.delete) {
+        await fs.writeFile(dst, f.content, "utf8");
+      }
+    }
+    return await runVerify(verifyCmd.trim(), tmpDir);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 export async function processThreadReplyJob(
   payload: ThreadReplyJobPayload,
   deps: ThreadWorkerDeps
@@ -116,38 +170,89 @@ export async function processThreadReplyJob(
     return { intent: "ignored_bot", replyBody: "" };
   }
 
-  const token = deps.mintToken
-    ? await deps.mintToken(payload.installationId)
-    : await mintInstallationToken({ appId: deps.appId, privateKey: deps.privateKey }, payload.installationId);
+  const provider = payload.vcsProvider || "github";
+  const isGitHub = provider === "github";
 
-  const gh: ThreadGitHubClient = deps.createGitHubClient
-    ? deps.createGitHubClient(token)
-    : new Octokit({ auth: token });
+  let gh: ThreadGitHubClient | undefined;
+  const nonGhAdapter = !isGitHub
+    ? createVCSAdapter({
+        vcsProvider: provider,
+        tenantId: payload.tenantId,
+        installationId: payload.installationId,
+        settings: payload.settings,
+        masterKey: deps.masterKey,
+        appId: deps.appId,
+        privateKey: deps.privateKey,
+        appSlug: deps.appSlug || "quality",
+        fetchImpl: deps.fetchImpl,
+      })
+    : undefined;
 
-  const [commentsRes, filesRes, fileObj, blast] = await Promise.all([
-    gh.rest.pulls.listReviewComments({
-      owner: payload.owner,
-      repo: payload.repo,
-      pull_number: payload.prNumber,
-      per_page: 100,
-    }),
-    gh.rest.pulls.listFiles({
-      owner: payload.owner,
-      repo: payload.repo,
-      pull_number: payload.prNumber,
-      per_page: 100,
-    }),
-    fetchFileContentAndSha(gh, payload.owner, payload.repo, payload.path, payload.headSha),
-    fetchBlastRadius(deps.indexerUrl, deps.indexerToken, payload.repoId, payload.path ? [payload.path] : []),
-  ]);
+  let commentsList: Array<{ id: number | string; inReplyToId?: number; discussionId?: string; authorLogin: string; body: string }> = [];
+  let prFiles: Array<{ path: string; patch: string }> = [];
+  let fileContent = "";
+  let fileSha: string | undefined;
 
-  const snippet = formatSnippet(fileObj.content, payload.line);
+  if (isGitHub) {
+    const token = deps.mintToken
+      ? await deps.mintToken(payload.installationId)
+      : await mintInstallationToken({ appId: deps.appId, privateKey: deps.privateKey }, payload.installationId);
+
+    gh = deps.createGitHubClient
+      ? deps.createGitHubClient(token)
+      : new Octokit({ auth: token });
+
+    const [commentsRes, filesRes, fileObj] = await Promise.all([
+      gh.rest.pulls.listReviewComments({
+        owner: payload.owner,
+        repo: payload.repo,
+        pull_number: payload.prNumber,
+        per_page: 100,
+      }),
+      gh.rest.pulls.listFiles({
+        owner: payload.owner,
+        repo: payload.repo,
+        pull_number: payload.prNumber,
+        per_page: 100,
+      }),
+      fetchFileContentAndSha(gh, payload.owner, payload.repo, payload.path, payload.headSha),
+    ]);
+    commentsList = (commentsRes.data || []).map((c) => ({
+      id: c.id,
+      inReplyToId: c.in_reply_to_id,
+      authorLogin: c.user?.login || "unknown",
+      body: c.body || "",
+    }));
+    prFiles = (filesRes.data || []).map((f) => ({ path: f.filename, patch: f.patch || "" }));
+    fileContent = fileObj.content;
+    fileSha = fileObj.sha;
+  } else if (nonGhAdapter) {
+    const [commentsData, filesData, content] = await Promise.all([
+      nonGhAdapter.listDiscussionComments(payload.fullName, payload.prNumber),
+      nonGhAdapter.listPullRequestFiles(payload.fullName, payload.prNumber),
+      payload.path ? nonGhAdapter.getFileContent(payload.fullName, payload.path, payload.headSha) : Promise.resolve(""),
+    ]);
+    commentsList = commentsData.map((c) => ({
+      id: c.id,
+      discussionId: c.discussionId,
+      authorLogin: c.authorLogin,
+      body: c.body,
+    }));
+    prFiles = filesData;
+    fileContent = content;
+  }
+
+  const blast = await fetchBlastRadius(deps.indexerUrl, deps.indexerToken, payload.repoId, payload.path ? [payload.path] : []);
+  const snippet = formatSnippet(fileContent, payload.line);
   const rootId = payload.threadRootId || payload.inReplyToId || payload.commentId;
-  const threadComments = (commentsRes.data || []).filter(
-    (c) => c.id === rootId || c.in_reply_to_id === rootId
+  const threadComments = commentsList.filter(
+    (c) =>
+      c.id === rootId ||
+      c.inReplyToId === rootId ||
+      (payload.discussionId && c.discussionId === payload.discussionId)
   );
-  const threadHistory = threadComments.map((c) => `@${c.user?.login || "unknown"}: ${c.body || ""}`);
-  const filePatch = (filesRes.data || []).find((f) => f.filename === payload.path)?.patch || payload.diffHunk || "";
+  const threadHistory = threadComments.map((c) => `@${c.authorLogin || "unknown"}: ${c.body || ""}`);
+  const filePatch = prFiles.find((f) => f.path === payload.path)?.patch || payload.diffHunk || "";
 
   const creds = resolveThreadLLM(payload, deps.masterKey, deps.defaultLLM);
   const llm = creds ? (deps.createLLMClient ? deps.createLLMClient(creds) : createBYOKChatClient(creds)) : undefined;
@@ -186,7 +291,7 @@ export async function processThreadReplyJob(
       replyBody = "Cannot generate a fix commit because no LLM credentials are configured for this repository.";
     } else {
       let headRef = payload.headRef;
-      if (!headRef) {
+      if (!headRef && gh) {
         const prData = await gh.rest.pulls.get({
           owner: payload.owner,
           repo: payload.repo,
@@ -194,47 +299,70 @@ export async function processThreadReplyJob(
         });
         headRef = prData.data.head.ref;
       }
-      const prompt = [
-        `Target file: ${payload.path}`,
-        `Thread:\n${threadHistory.join("\n---\n")}`,
-        `Current file content:\n${fileObj.content}`,
-        `Developer request:\n${payload.body}`,
-      ].join("\n\n");
-      const raw = await llm.complete(
-        'Generate the complete updated file(s) fixing the issue in this review thread. Respond with strict JSON: {"commit_message": string, "files": [{"path": string, "content": string}]}. Preserve existing style and unrelated code.',
-        prompt
-      );
-      const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-      const parsed = JSON.parse(cleaned) as {
-        commit_message?: string;
-        files?: Array<{ path?: string; content?: string }>;
-      };
-      const filesToCommit = (parsed.files || []).filter(
-        (f): f is { path: string; content: string } =>
-          Boolean(f.path && typeof f.content === "string" && isSafeRepoRelativePath(f.path))
-      );
-      if (filesToCommit.length === 0) {
-        replyBody = "Could not produce a safe file patch for `@quality commit fix`.";
+      if (!headRef) {
+        replyBody = "Could not determine target branch for automated commit.";
       } else {
-        const committedPaths: string[] = [];
-        for (const f of filesToCommit) {
-          const existing =
-            f.path === payload.path
-              ? fileObj
-              : await fetchFileContentAndSha(gh, payload.owner, payload.repo, f.path, headRef);
-          const commitRes = await gh.rest.repos.createOrUpdateFileContents({
-            owner: payload.owner,
-            repo: payload.repo,
-            path: f.path,
-            message: parsed.commit_message || `fix: address review feedback on ${f.path}`,
-            content: Buffer.from(f.content, "utf8").toString("base64"),
-            branch: headRef,
-            ...(existing.sha ? { sha: existing.sha } : {}),
-          });
-          commitSha = commitRes.data.commit?.sha || commitSha;
-          committedPaths.push(`\`${f.path}\``);
+        const prompt = [
+          `Target file: ${payload.path}`,
+          `Thread:\n${threadHistory.join("\n---\n")}`,
+          `Current file content:\n${fileContent}`,
+          `Developer request:\n${payload.body}`,
+        ].join("\n\n");
+        const raw = await llm.complete(
+          'Generate complete updated file(s) fixing the issue in this review thread across all impacted files if needed. Respond with strict JSON: {"commit_message": string, "files": [{"path": string, "content": string}]}. Preserve existing style and unrelated code.',
+          prompt
+        );
+        const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+        const parsed = JSON.parse(cleaned) as {
+          commit_message?: string;
+          files?: Array<{ path?: string; content?: string }>;
+        };
+        const filesToCommit = (parsed.files || []).filter(
+          (f): f is { path: string; content: string } =>
+            Boolean(f.path && typeof f.content === "string" && isSafeRepoRelativePath(f.path))
+        );
+        if (filesToCommit.length === 0) {
+          replyBody = "Could not produce a safe file patch for `@quality commit fix`.";
+        } else {
+          const verify = await verifyPatchedFilesIfConfigured(
+            payload.settings.verify_command,
+            filesToCommit,
+            deps.runVerifyCommand || defaultVerifyCommand
+          );
+          if (!verify.ok) {
+            replyBody = `Aborted \`@quality commit fix\` because verification failed:\n\`\`\`\n${verify.output}\n\`\`\``;
+          } else if (nonGhAdapter) {
+            const committed = await nonGhAdapter.commitFiles({
+              fullName: payload.fullName,
+              branch: headRef,
+              message: parsed.commit_message || `fix: address review feedback`,
+              files: filesToCommit,
+            });
+            commitSha = committed.commitSha;
+            const committedPaths = filesToCommit.map((f) => `\`${f.path}\``);
+            replyBody = `Committed fix to branch \`${headRef}\`${commitSha ? ` (${commitSha.slice(0, 7)})` : ""} updating ${committedPaths.join(", ")}.`;
+          } else if (gh) {
+            const committedPaths: string[] = [];
+            for (const f of filesToCommit) {
+              const existing =
+                f.path === payload.path
+                  ? { content: fileContent, sha: fileSha }
+                  : await fetchFileContentAndSha(gh, payload.owner, payload.repo, f.path, headRef);
+              const commitRes = await gh.rest.repos.createOrUpdateFileContents({
+                owner: payload.owner,
+                repo: payload.repo,
+                path: f.path,
+                message: parsed.commit_message || `fix: address review feedback on ${f.path}`,
+                content: Buffer.from(f.content, "utf8").toString("base64"),
+                branch: headRef,
+                ...(existing.sha ? { sha: existing.sha } : {}),
+              });
+              commitSha = commitRes.data.commit?.sha || commitSha;
+              committedPaths.push(`\`${f.path}\``);
+            }
+            replyBody = `Committed fix to branch \`${headRef}\`${commitSha ? ` (${commitSha.slice(0, 7)})` : ""} updating ${committedPaths.join(", ")}.`;
+          }
         }
-        replyBody = `Committed fix to branch \`${headRef}\`${commitSha ? ` (${commitSha.slice(0, 7)})` : ""} updating ${committedPaths.join(", ")}.`;
       }
     }
   } else if (intent === "generate_tests") {
@@ -302,13 +430,23 @@ export async function processThreadReplyJob(
 
   if (replyBody) {
     defaultMetrics.inc("quality_threads_replied_total", "Total conversational PR thread replies", { intent });
-    await gh.rest.pulls.createReplyForReviewComment({
-      owner: payload.owner,
-      repo: payload.repo,
-      pull_number: payload.prNumber,
-      comment_id: rootId,
-      body: replyBody,
-    });
+    if (nonGhAdapter) {
+      await nonGhAdapter.replyToThread({
+        fullName: payload.fullName,
+        prNumber: payload.prNumber,
+        commentId: typeof rootId === "number" ? rootId : payload.commentId,
+        discussionId: payload.discussionId,
+        body: replyBody,
+      });
+    } else if (gh) {
+      await gh.rest.pulls.createReplyForReviewComment({
+        owner: payload.owner,
+        repo: payload.repo,
+        pull_number: payload.prNumber,
+        comment_id: rootId,
+        body: replyBody,
+      });
+    }
   }
 
   return { intent, replyBody, memoryId, commitSha };

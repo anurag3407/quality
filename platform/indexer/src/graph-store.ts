@@ -2,7 +2,12 @@
 // Copyright 2026 alibaba/open-code-review Contributors
 
 import { Pool } from "pg";
-import { BlastRadiusItem, generateEmbedding, toPgVectorLiteral } from "@quality/shared";
+import {
+  BlastRadiusItem,
+  generateEmbedding,
+  isNeuralEmbeddingsEnabled,
+  toPgVectorLiteral,
+} from "@quality/shared";
 import { ExtractedChunk, ExtractedEdge, ExtractedNode } from "./ast-parser";
 
 export interface IndexedChunkInput extends ExtractedChunk {
@@ -28,6 +33,7 @@ export interface SearchHit {
 }
 
 export interface GraphStore {
+  getExistingChunkEmbeddings?(repoId: string, filePath: string): Promise<Map<string, number[]>>;
   replaceFileIndex(
     repoId: string,
     filePath: string,
@@ -45,6 +51,26 @@ export interface GraphStore {
 
 export class PostgresGraphStore implements GraphStore {
   constructor(private readonly pool: Pool) {}
+
+  async getExistingChunkEmbeddings(repoId: string, filePath: string): Promise<Map<string, number[]>> {
+    const res = await this.pool.query<{ content_sha256: string; embedding_text: string }>(
+      `SELECT content_sha256, embedding::text AS embedding_text
+       FROM code_chunks
+       WHERE repo_id = $1 AND file_path = $2 AND content_sha256 <> ''`,
+      [repoId, filePath]
+    );
+    const out = new Map<string, number[]>();
+    for (const row of res.rows) {
+      const nums = row.embedding_text
+        .replace(/^\[|\]$/g, "")
+        .split(",")
+        .map((n) => Number(n));
+      if (nums.length > 0 && nums.every((n) => Number.isFinite(n))) {
+        out.set(row.content_sha256, nums);
+      }
+    }
+    return out;
+  }
 
   async replaceFileIndex(
     repoId: string,
@@ -102,11 +128,11 @@ export class PostgresGraphStore implements GraphStore {
 
       for (const c of chunks) {
         await client.query(
-          `INSERT INTO code_chunks (repo_id, file_path, symbol_name, start_line, end_line, content, embedding)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
+          `INSERT INTO code_chunks (repo_id, file_path, symbol_name, start_line, end_line, content, content_sha256, embedding)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector)
            ON CONFLICT (repo_id, file_path, start_line, end_line) DO UPDATE
-           SET symbol_name = EXCLUDED.symbol_name, content = EXCLUDED.content, embedding = EXCLUDED.embedding`,
-          [repoId, filePath, c.symbolName, c.startLine, c.endLine, c.content, toPgVectorLiteral(c.embedding)]
+           SET symbol_name = EXCLUDED.symbol_name, content = EXCLUDED.content, content_sha256 = EXCLUDED.content_sha256, embedding = EXCLUDED.embedding`,
+          [repoId, filePath, c.symbolName, c.startLine, c.endLine, c.content, c.contentSha256 || "", toPgVectorLiteral(c.embedding)]
         );
       }
 
@@ -243,6 +269,9 @@ export class PostgresGraphStore implements GraphStore {
 
   async semanticSearch(repoId: string, query: string, topK = 10): Promise<SearchHit[]> {
     const vec = await generateEmbedding(query);
+    const neural = isNeuralEmbeddingsEnabled();
+    const vecWeight = neural ? 1.0 : 0.25;
+    const ftsWeight = neural ? 1.0 : 2.0;
     // Hybrid Reciprocal Rank Fusion (RRF): blend pgvector cosine rank + tsvector BM25 rank.
     const res = await this.pool.query<SearchHit>(
       `WITH vec_hits AS (
@@ -266,7 +295,8 @@ export class PostgresGraphStore implements GraphStore {
                 COALESCE(v.start_line, f.start_line) AS start_line,
                 COALESCE(v.end_line, f.end_line) AS end_line,
                 COALESCE(v.content, f.content) AS content,
-                COALESCE(1.0 / (60.0 + v.vec_rank), 0.0) + COALESCE(1.0 / (60.0 + f.fts_rank), 0.0) AS score
+                ($5::real * COALESCE(1.0 / (60.0 + v.vec_rank), 0.0)) +
+                ($6::real * COALESCE(1.0 / (60.0 + f.fts_rank), 0.0)) AS score
          FROM vec_hits v
          FULL OUTER JOIN fts_hits f ON v.id = f.id
        )
@@ -274,7 +304,7 @@ export class PostgresGraphStore implements GraphStore {
        FROM combined
        ORDER BY score DESC
        LIMIT $4`,
-      [repoId, toPgVectorLiteral(vec), query, topK]
+      [repoId, toPgVectorLiteral(vec), query, topK, vecWeight, ftsWeight]
     );
     return res.rows;
   }

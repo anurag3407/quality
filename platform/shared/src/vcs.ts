@@ -16,13 +16,17 @@ export interface NormalizedWebhookEvent {
   prBody?: string;
   baseRef?: string;
   baseSha?: string;
+  headRef?: string;
   headSha?: string;
+  headRepoFullName?: string;
+  merged?: boolean;
   ref?: string;
   beforeSha?: string;
   afterSha?: string;
   actorLogin?: string;
   actorIsBot?: boolean;
   commentId?: number;
+  discussionId?: string;
   commentBody?: string;
   inReplyToId?: number;
   filePath?: string;
@@ -82,7 +86,10 @@ export function normalizeGitLabWebhook(
       prBody: String(attrs.description || ""),
       baseRef: String(attrs.target_branch || defaultBranch),
       baseSha: String(attrs.diff_refs?.base_sha || ""),
+      headRef: String(attrs.source_branch || ""),
       headSha: String(attrs.last_commit?.id || attrs.diff_refs?.head_sha || ""),
+      headRepoFullName: String(attrs.source?.path_with_namespace || repoFullName),
+      merged: attrs.state === "merged" || attrs.action === "merge",
       actorLogin,
       actorIsBot,
     };
@@ -104,8 +111,10 @@ export function normalizeGitLabWebhook(
       prTitle: String(mr.title || ""),
       prBody: String(mr.description || ""),
       baseRef: String(mr.target_branch || defaultBranch),
+      headRef: String(mr.source_branch || ""),
       headSha: String(mr.last_commit?.id || ""),
       commentId: Number(attrs.id || 0),
+      discussionId: attrs.discussion_id ? String(attrs.discussion_id) : undefined,
       commentBody: String(attrs.note || ""),
       filePath: attrs.position?.new_path ? String(attrs.position.new_path) : undefined,
       lineNumber: attrs.position?.new_line ? Number(attrs.position.new_line) : undefined,
@@ -166,8 +175,10 @@ export function normalizeBitbucketWebhook(
         prTitle: String(pr.title || ""),
         prBody: String(pr.description || ""),
         baseRef: String(pr.destination?.branch?.name || defaultBranch),
+        headRef: String(pr.source?.branch?.name || ""),
         headSha: String(pr.source?.commit?.hash || ""),
         commentId: Number(comment.id || 0),
+        inReplyToId: comment.parent?.id ? Number(comment.parent.id) : undefined,
         commentBody: String(comment.content?.raw || ""),
         filePath: inline?.path ? String(inline.path) : undefined,
         lineNumber: inline?.to ? Number(inline.to) : undefined,
@@ -190,7 +201,10 @@ export function normalizeBitbucketWebhook(
       prBody: String(pr.description || ""),
       baseRef: String(pr.destination?.branch?.name || defaultBranch),
       baseSha: String(pr.destination?.commit?.hash || ""),
+      headRef: String(pr.source?.branch?.name || ""),
       headSha: String(pr.source?.commit?.hash || ""),
+      headRepoFullName: String(pr.source?.repository?.full_name || repoFullName),
+      merged: ev === "pullrequest:fulfilled",
       actorLogin,
       actorIsBot: false,
     };

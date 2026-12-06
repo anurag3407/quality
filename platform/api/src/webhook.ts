@@ -93,7 +93,9 @@ export async function handleGitHubWebhook(
         const job: IndexJobPayload = {
           jobId: `idx-${r.repoId}-${Date.now()}`,
           tenantId,
+          orgId: tenantId,
           installationId,
+          vcsProvider: "github",
           repoId: r.repoId,
           owner,
           repo,
@@ -133,7 +135,9 @@ export async function handleGitHubWebhook(
           await deps.dispatcher.enqueueIndex({
             jobId: `idx-${r.repoId}-${Date.now()}`,
             tenantId: res.tenantId,
+            orgId: res.tenantId,
             installationId,
+            vcsProvider: "github",
             repoId: r.repoId,
             owner,
             repo,
@@ -391,7 +395,9 @@ export async function handleGitHubWebhook(
     await deps.dispatcher.enqueueIndex({
       jobId,
       tenantId: repoRow.tenant_id,
+      orgId: repoRow.tenant_id,
       installationId: repoRow.installation_id,
+      vcsProvider: "github",
       repoId: repoRow.repo_id,
       owner,
       repo,
@@ -400,6 +406,7 @@ export async function handleGitHubWebhook(
       beforeSha: String(payload.before || ""),
       afterSha,
       mode: "incremental",
+      settings: repoRow.settings || {},
     });
     return { status: 202, body: { ok: true, jobId } };
   }
@@ -430,6 +437,24 @@ export async function handleNormalizedVCSWebhook(
   const [owner, repo] = repoRow.full_name.split("/");
 
   if (ev.eventType === "pull_request" && ev.prNumber) {
+    if (ev.action === "closed") {
+      const jobId = `fb-${repoRow.repo_id}-${ev.prNumber}-${Date.now()}`;
+      await deps.dispatcher.enqueueFeedbackSync?.({
+        jobId,
+        tenantId: repoRow.tenant_id,
+        installationId: repoRow.installation_id,
+        vcsProvider: ev.provider,
+        repoId: repoRow.repo_id,
+        owner,
+        repo,
+        fullName: repoRow.full_name,
+        prNumber: ev.prNumber,
+        merged: Boolean(ev.merged),
+        headSha: ev.headSha || "",
+        settings: repoRow.settings || {},
+      });
+      return { status: 202, body: { ok: true, provider: ev.provider, action: "feedback_sync", jobId } };
+    }
     if (!["opened", "synchronize", "reopened"].includes(ev.action || "")) {
       return { status: 200, body: { ok: true, ignored: `action:${ev.action}` } };
     }
@@ -459,6 +484,7 @@ export async function handleNormalizedVCSWebhook(
         prNumber: ev.prNumber,
         prTitle: ev.prTitle,
         prBody: ev.prBody,
+        headRepoFullName: ev.headRepoFullName,
         baseRef: ev.baseRef || repoRow.default_branch,
         baseSha: ev.baseSha || "",
         headSha: ev.headSha || "",
@@ -472,6 +498,73 @@ export async function handleNormalizedVCSWebhook(
     return { status: 202, body: { ok: true, provider: ev.provider, jobId, superseded } };
   }
 
+  if (ev.eventType === "issue_comment" && ev.prNumber) {
+    const text = (ev.commentBody || "").trim();
+    if (!/^\/(quality|review)\b/i.test(text)) {
+      return { status: 200, body: { ok: true, ignored: "no_slash_command" } };
+    }
+    const superseded = await deps.store.supersedeQueuedReviewJobs(repoRow.repo_id, ev.prNumber);
+    const jobId = `rev-${repoRow.repo_id}-${ev.prNumber}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    await deps.store.createReviewJob({ id: jobId, repoId: repoRow.repo_id, prNumber: ev.prNumber, headSha: ev.headSha || "" });
+    await deps.dispatcher.enqueueReview(
+      {
+        jobId,
+        tenantId: repoRow.tenant_id,
+        installationId: repoRow.installation_id,
+        vcsProvider: ev.provider,
+        repoId: repoRow.repo_id,
+        owner,
+        repo,
+        fullName: repoRow.full_name,
+        defaultBranch: repoRow.default_branch,
+        prNumber: ev.prNumber,
+        prTitle: ev.prTitle,
+        prBody: ev.prBody,
+        headRepoFullName: ev.headRepoFullName,
+        baseRef: ev.baseRef || repoRow.default_branch,
+        baseSha: ev.baseSha || "",
+        headSha: ev.headSha || "",
+        trigger: "issue_comment",
+        triggeredBy: ev.actorLogin,
+        settings: repoRow.settings || {},
+      },
+      superseded
+    );
+    return { status: 202, body: { ok: true, provider: ev.provider, jobId, superseded } };
+  }
+
+  if (ev.eventType === "review_comment" && ev.prNumber && ev.commentId) {
+    const bodyText = (ev.commentBody || "").trim();
+    if (!/@quality\b/i.test(bodyText) && !ev.inReplyToId && !ev.discussionId) {
+      return { status: 200, body: { ok: true, ignored: "unrelated_thread" } };
+    }
+    const jobId = `thr-${repoRow.repo_id}-${ev.prNumber}-${ev.commentId}-${Date.now()}`;
+    await deps.dispatcher.enqueueThreadReply({
+      jobId,
+      tenantId: repoRow.tenant_id,
+      installationId: repoRow.installation_id,
+      vcsProvider: ev.provider,
+      repoId: repoRow.repo_id,
+      owner,
+      repo,
+      fullName: repoRow.full_name,
+      headRepoFullName: ev.headRepoFullName,
+      prNumber: ev.prNumber,
+      commentId: ev.commentId,
+      discussionId: ev.discussionId,
+      inReplyToId: ev.inReplyToId,
+      path: ev.filePath || "",
+      line: ev.lineNumber,
+      authorLogin: ev.actorLogin || "member",
+      authorAssociation: "MEMBER",
+      body: bodyText,
+      headRef: ev.headRef,
+      headSha: ev.headSha,
+      settings: repoRow.settings || {},
+    });
+    return { status: 202, body: { ok: true, provider: ev.provider, jobId } };
+  }
+
   if (ev.eventType === "push") {
     const expectedRef = `refs/heads/${repoRow.default_branch}`;
     if (ev.ref !== expectedRef || !ev.afterSha || /^0+$/.test(ev.afterSha)) {
@@ -481,7 +574,9 @@ export async function handleNormalizedVCSWebhook(
     await deps.dispatcher.enqueueIndex({
       jobId,
       tenantId: repoRow.tenant_id,
+      orgId: repoRow.tenant_id,
       installationId: repoRow.installation_id,
+      vcsProvider: ev.provider,
       repoId: repoRow.repo_id,
       owner,
       repo,
@@ -490,6 +585,7 @@ export async function handleNormalizedVCSWebhook(
       beforeSha: ev.beforeSha,
       afterSha: ev.afterSha,
       mode: "incremental",
+      settings: repoRow.settings || {},
     });
     return { status: 202, body: { ok: true, provider: ev.provider, jobId } };
   }

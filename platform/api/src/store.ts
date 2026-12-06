@@ -8,6 +8,7 @@ import {
   RepositorySettings,
   toPgVectorLiteral,
 } from "@quality/shared";
+import { OrgRole } from "./auth";
 
 export interface TenantRow {
   id: string;
@@ -45,6 +46,35 @@ export interface AuditEventRow {
   resource_type: string;
   resource_id: string;
   metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface OrgMemberRow {
+  tenant_id: string;
+  user_id: string;
+  login: string;
+  role: OrgRole;
+  created_at: string;
+}
+
+export interface SubscriptionRow {
+  tenant_id: string;
+  stripe_customer_id?: string | null;
+  stripe_subscription_id?: string | null;
+  plan: string;
+  status: string;
+  seat_limit: number;
+  monthly_token_limit: number;
+  updated_at: string;
+}
+
+export interface UsageLedgerRow {
+  id: string;
+  tenant_id: string;
+  repo_id?: string | null;
+  job_id: string;
+  tokens_used: number;
+  cost_micros: number;
   created_at: string;
 }
 
@@ -144,6 +174,27 @@ export interface ControlPlaneStore {
     metadata?: Record<string, unknown>;
   }): Promise<void>;
   listAuditEvents(tenantId: string, limit?: number): Promise<AuditEventRow[]>;
+  upsertOrgMembership(input: { tenantId: string; userLogin: string; githubUserId?: number; role: OrgRole }): Promise<OrgMemberRow>;
+  listOrgMembers(tenantId: string): Promise<OrgMemberRow[]>;
+  connectVcsRepository(input: {
+    tenantId: string;
+    vcsProvider: "gitlab" | "bitbucket";
+    fullName: string;
+    defaultBranch: string;
+    externalId?: string;
+    settings: RepositorySettings;
+  }): Promise<RepositoryRow>;
+  upsertSubscription(input: {
+    tenantId: string;
+    stripeCustomerId?: string;
+    stripeSubscriptionId?: string;
+    plan: string;
+    status: string;
+    seatLimit: number;
+    monthlyTokenLimit: number;
+  }): Promise<SubscriptionRow>;
+  getSubscription(tenantId: string): Promise<SubscriptionRow | null>;
+  listUsageLedger(tenantId: string, limit?: number): Promise<UsageLedgerRow[]>;
 }
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
@@ -442,6 +493,125 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async listAuditEvents(tenantId: string, limit = 50): Promise<AuditEventRow[]> {
     const res = await this.pool.query<AuditEventRow>(
       `SELECT * FROM audit_events WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [tenantId, limit]
+    );
+    return res.rows;
+  }
+
+  async upsertOrgMembership(input: {
+    tenantId: string;
+    userLogin: string;
+    githubUserId?: number;
+    role: OrgRole;
+  }): Promise<OrgMemberRow> {
+    const userId = input.githubUserId ? `usr-${input.githubUserId}` : `usr-${input.userLogin}`;
+    await this.pool.query(
+      `INSERT INTO users (id, github_user_id, login)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (login) DO UPDATE SET github_user_id = COALESCE(EXCLUDED.github_user_id, users.github_user_id)`,
+      [userId, input.githubUserId ?? null, input.userLogin]
+    );
+    const uRes = await this.pool.query<{ id: string }>(`SELECT id FROM users WHERE login = $1`, [input.userLogin]);
+    const resolvedUserId = uRes.rows[0]?.id || userId;
+    const mRes = await this.pool.query<{ tenant_id: string; user_id: string; role: OrgRole; created_at: string }>(
+      `INSERT INTO org_memberships (tenant_id, user_id, role)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = EXCLUDED.role, updated_at = NOW()
+       RETURNING tenant_id, user_id, role, created_at`,
+      [input.tenantId, resolvedUserId, input.role]
+    );
+    return { ...mRes.rows[0], login: input.userLogin };
+  }
+
+  async listOrgMembers(tenantId: string): Promise<OrgMemberRow[]> {
+    const res = await this.pool.query<OrgMemberRow>(
+      `SELECT m.tenant_id, m.user_id, u.login, m.role, m.created_at
+       FROM org_memberships m
+       JOIN users u ON u.id = m.user_id
+       WHERE m.tenant_id = $1
+       ORDER BY m.created_at ASC`,
+      [tenantId]
+    );
+    return res.rows;
+  }
+
+  async connectVcsRepository(input: {
+    tenantId: string;
+    vcsProvider: "gitlab" | "bitbucket";
+    fullName: string;
+    defaultBranch: string;
+    externalId?: string;
+    settings: RepositorySettings;
+  }): Promise<RepositoryRow> {
+    // Deterministic negative installation ID for non-GitHub VCS bindings so FK stays satisfied.
+    const synthHash = crypto.createHash("sha256").update(`vcs:${input.tenantId}:${input.vcsProvider}`).digest();
+    const synthInstId = -1 * (synthHash.readUInt32BE(0) || 1);
+    const tenant = await this.getTenant(input.tenantId);
+    await this.pool.query(
+      `INSERT INTO installations (installation_id, tenant_id, account_login, status)
+       VALUES ($1, $2, $3, 'active')
+       ON CONFLICT (installation_id) DO NOTHING`,
+      [synthInstId, input.tenantId, tenant?.account_login || input.tenantId]
+    );
+
+    const repoId = input.externalId || `${input.vcsProvider === "gitlab" ? "gl" : "bb"}-${crypto.randomUUID().slice(0, 12)}`;
+    const res = await this.pool.query<RepositoryRow>(
+      `INSERT INTO repositories (repo_id, tenant_id, installation_id, vcs_provider, full_name, default_branch, enabled, settings)
+       VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7::jsonb)
+       ON CONFLICT (full_name) DO UPDATE
+       SET vcs_provider = EXCLUDED.vcs_provider, default_branch = EXCLUDED.default_branch, settings = EXCLUDED.settings, enabled = TRUE, updated_at = NOW()
+       RETURNING *`,
+      [repoId, input.tenantId, synthInstId, input.vcsProvider, input.fullName, input.defaultBranch || "main", JSON.stringify(input.settings || {})]
+    );
+    return res.rows[0];
+  }
+
+  async upsertSubscription(input: {
+    tenantId: string;
+    stripeCustomerId?: string;
+    stripeSubscriptionId?: string;
+    plan: string;
+    status: string;
+    seatLimit: number;
+    monthlyTokenLimit: number;
+  }): Promise<SubscriptionRow> {
+    const res = await this.pool.query<SubscriptionRow>(
+      `INSERT INTO subscriptions (tenant_id, stripe_customer_id, stripe_subscription_id, plan, status, seat_limit, monthly_token_limit)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (tenant_id) DO UPDATE
+       SET stripe_customer_id = COALESCE(EXCLUDED.stripe_customer_id, subscriptions.stripe_customer_id),
+           stripe_subscription_id = COALESCE(EXCLUDED.stripe_subscription_id, subscriptions.stripe_subscription_id),
+           plan = EXCLUDED.plan,
+           status = EXCLUDED.status,
+           seat_limit = EXCLUDED.seat_limit,
+           monthly_token_limit = EXCLUDED.monthly_token_limit,
+           updated_at = NOW()
+       RETURNING *`,
+      [
+        input.tenantId,
+        input.stripeCustomerId || null,
+        input.stripeSubscriptionId || null,
+        input.plan,
+        input.status,
+        input.seatLimit,
+        input.monthlyTokenLimit,
+      ]
+    );
+    await this.pool.query(
+      `UPDATE tenants SET plan = $2, monthly_token_limit = $3, updated_at = NOW() WHERE id = $1`,
+      [input.tenantId, input.plan, input.monthlyTokenLimit]
+    );
+    return res.rows[0];
+  }
+
+  async getSubscription(tenantId: string): Promise<SubscriptionRow | null> {
+    const res = await this.pool.query<SubscriptionRow>(`SELECT * FROM subscriptions WHERE tenant_id = $1`, [tenantId]);
+    return res.rows[0] || null;
+  }
+
+  async listUsageLedger(tenantId: string, limit = 50): Promise<UsageLedgerRow[]> {
+    const res = await this.pool.query<UsageLedgerRow>(
+      `SELECT * FROM usage_ledger WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2`,
       [tenantId, limit]
     );
     return res.rows;

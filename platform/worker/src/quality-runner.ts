@@ -6,6 +6,7 @@ import fs from "fs/promises";
 import path from "path";
 import { BYOKCredentials, RepositorySettings } from "@quality/shared";
 import { promisify } from "util";
+import { CredentialProxyHandle, startEphemeralLLMProxy } from "./sandbox/llm-proxy";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,6 +27,7 @@ export interface QualityRunOptions {
   ruleFilePath?: string;
   backgroundFilePath?: string;
   processTimeoutMs?: number;
+  useCredentialProxy?: boolean;
 }
 
 export interface QualityRunResult {
@@ -89,48 +91,62 @@ export async function runQualityBinary(opts: QualityRunOptions): Promise<Quality
     args.push("--background-file", opts.backgroundFilePath);
   }
 
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-    HOME: path.dirname(opts.ocrHome),
-    LC_ALL: "C",
-    OCR_HOME: opts.ocrHome,
-    OCR_NO_UPDATE: "1",
-    OCR_ENABLE_TELEMETRY: "0",
-    OCR_LLM_TOKEN: opts.llm.apiKey,
-    ...(opts.llm.url ? { OCR_LLM_URL: opts.llm.url } : {}),
-    ...(opts.llm.model ? { OCR_LLM_MODEL: opts.llm.model } : {}),
-    ...(opts.llm.protocol ? { OCR_LLM_PROTOCOL: opts.llm.protocol } : {}),
-    ...(opts.llm.authHeader ? { OCR_LLM_AUTH_HEADER: opts.llm.authHeader } : {}),
-    ...(opts.graphUrl ? { QUALITY_GRAPH_URL: opts.graphUrl } : {}),
-    ...(opts.graphToken ? { QUALITY_GRAPH_TOKEN: opts.graphToken } : {}),
-    ...(opts.repoId ? { QUALITY_REPO_ID: opts.repoId } : {}),
-  };
+  const useProxy = opts.useCredentialProxy !== false && process.env.WORKER_LLM_PROXY !== "0";
+  const proxy: CredentialProxyHandle | null = useProxy
+    ? await startEphemeralLLMProxy(opts.llm).catch(() => null)
+    : null;
 
-  let exitCode = 0;
-  let stderr = "";
   try {
-    const res = await execFileAsync(opts.binaryPath, args, {
-      cwd: opts.repoDir,
-      env,
-      timeout: opts.processTimeoutMs || 15 * 60_000,
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    stderr = res.stderr || "";
-  } catch (err: unknown) {
-    const execErr = err as { code?: number; stderr?: string; message?: string };
-    exitCode = typeof execErr.code === "number" ? execErr.code : 1;
-    stderr = execErr.stderr || execErr.message || String(err);
+    const effectiveLlmUrl = proxy ? proxy.proxyBaseUrl : opts.llm.url;
+    const effectiveLlmToken = proxy ? proxy.ephemeralToken : opts.llm.apiKey;
+
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+      HOME: path.dirname(opts.ocrHome),
+      LC_ALL: "C",
+      OCR_HOME: opts.ocrHome,
+      OCR_NO_UPDATE: "1",
+      OCR_ENABLE_TELEMETRY: "0",
+      OCR_LLM_TOKEN: effectiveLlmToken,
+      ...(effectiveLlmUrl ? { OCR_LLM_URL: effectiveLlmUrl } : {}),
+      ...(opts.llm.model ? { OCR_LLM_MODEL: opts.llm.model } : {}),
+      ...(opts.llm.protocol ? { OCR_LLM_PROTOCOL: opts.llm.protocol } : {}),
+      ...(opts.llm.authHeader ? { OCR_LLM_AUTH_HEADER: opts.llm.authHeader } : {}),
+      ...(opts.graphUrl ? { QUALITY_GRAPH_URL: opts.graphUrl } : {}),
+      ...(opts.graphToken ? { QUALITY_GRAPH_TOKEN: opts.graphToken } : {}),
+      ...(opts.repoId ? { QUALITY_REPO_ID: opts.repoId } : {}),
+    };
+
+    let exitCode = 0;
+    let stderr = "";
+    try {
+      const res = await execFileAsync(opts.binaryPath, args, {
+        cwd: opts.repoDir,
+        env,
+        timeout: opts.processTimeoutMs || 15 * 60_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      stderr = res.stderr || "";
+    } catch (err: unknown) {
+      const execErr = err as { code?: number; stderr?: string; message?: string };
+      exitCode = typeof execErr.code === "number" ? execErr.code : 1;
+      stderr = execErr.stderr || execErr.message || String(err);
+    }
+
+    await fs.writeFile(opts.stderrPath, stderr, { mode: 0o600 }).catch(() => undefined);
+
+    let rawJson: QualityRunResult["rawJson"];
+    try {
+      const raw = await fs.readFile(opts.resultPath, "utf8");
+      rawJson = JSON.parse(raw);
+    } catch {
+      rawJson = undefined;
+    }
+
+    return { exitCode, stderr, rawJson };
+  } finally {
+    if (proxy) {
+      await proxy.close().catch(() => undefined);
+    }
   }
-
-  await fs.writeFile(opts.stderrPath, stderr, { mode: 0o600 }).catch(() => undefined);
-
-  let rawJson: QualityRunResult["rawJson"];
-  try {
-    const raw = await fs.readFile(opts.resultPath, "utf8");
-    rawJson = JSON.parse(raw);
-  } catch {
-    rawJson = undefined;
-  }
-
-  return { exitCode, stderr, rawJson };
 }

@@ -81,6 +81,7 @@ interface CommentFeedback {
 interface AuthState {
   authenticated: boolean;
   installUrl: string;
+  role?: string;
   tenant?: {
     id: string;
     login: string;
@@ -90,16 +91,30 @@ interface AuthState {
   } | null;
 }
 
+interface OrgMember {
+  user_id: string;
+  login: string;
+  role: string;
+}
+
 export default function DashboardPage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [repos, setRepos] = useState<RepoItem[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
-  const [tab, setTab] = useState<"settings" | "reviews" | "memories" | "audit">("settings");
+  const [tab, setTab] = useState<"settings" | "reviews" | "memories" | "audit" | "org">("settings");
   const [reviews, setReviews] = useState<ReviewJob[]>([]);
   const [memories, setMemories] = useState<TeamMemory[]>([]);
   const [feedback, setFeedback] = useState<CommentFeedback[]>([]);
   const [audits, setAudits] = useState<AuditEvent[]>([]);
+  const [members, setMembers] = useState<OrgMember[]>([]);
   const [statusMsg, setStatusMsg] = useState<string>("");
+
+  const [vcsProviderInput, setVcsProviderInput] = useState<"gitlab" | "bitbucket">("gitlab");
+  const [vcsFullName, setVcsFullName] = useState("");
+  const [vcsToken, setVcsToken] = useState("");
+  const [vcsBaseUrl, setVcsBaseUrl] = useState("");
+  const [memberLogin, setMemberLogin] = useState("");
+  const [memberRole, setMemberRole] = useState<"admin" | "member" | "viewer">("admin");
 
   const [effort, setEffort] = useState("medium");
   const [language, setLanguage] = useState("");
@@ -126,9 +141,10 @@ export default function DashboardPage() {
     const me = (await meRes.json()) as AuthState;
     setAuth(me);
     if (me.authenticated) {
-      const [rRes, aRes] = await Promise.all([
+      const [rRes, aRes, mRes] = await Promise.all([
         fetch("/api/repos", { credentials: "include" }),
         fetch("/api/audit", { credentials: "include" }),
+        fetch("/api/org/members", { credentials: "include" }),
       ]);
       if (rRes.ok) {
         const data = (await rRes.json()) as { repositories: RepoItem[] };
@@ -139,6 +155,9 @@ export default function DashboardPage() {
       }
       if (aRes.ok) {
         setAudits(((await aRes.json()) as { events: AuditEvent[] }).events);
+      }
+      if (mRes.ok) {
+        setMembers(((await mRes.json()) as { members: OrgMember[] }).members);
       }
     }
   }
@@ -418,6 +437,9 @@ export default function DashboardPage() {
                     </button>
                     <button className={`tab ${tab === "audit" ? "active" : ""}`} onClick={() => setTab("audit")}>
                       Audit Log ({audits.length})
+                    </button>
+                    <button className={`tab ${tab === "org" ? "active" : ""}`} onClick={() => setTab("org")}>
+                      Org, Billing & VCS
                     </button>
                   </div>
 
@@ -708,6 +730,112 @@ export default function DashboardPage() {
                         ))}
                       </tbody>
                     </table>
+                  )}
+
+                  {tab === "org" && (
+                    <div style={{ display: "grid", gap: 18 }}>
+                      <div>
+                        <h4 style={{ marginTop: 0 }}>Connect GitLab or Bitbucket Repository</h4>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const res = await fetch("/api/repos/connect-vcs", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              credentials: "include",
+                              body: JSON.stringify({
+                                vcs_provider: vcsProviderInput,
+                                full_name: vcsFullName,
+                                token: vcsToken,
+                                base_url: vcsBaseUrl || undefined,
+                              }),
+                            });
+                            if (res.ok) {
+                              setVcsFullName("");
+                              setVcsToken("");
+                              setStatusMsg("Connected external repository and queued initial graph index.");
+                              await refreshAll();
+                            } else {
+                              setStatusMsg("Failed to connect repository.");
+                            }
+                          }}
+                          style={{ display: "flex", gap: 8, flexWrap: "wrap" }}
+                        >
+                          <select
+                            value={vcsProviderInput}
+                            onChange={(e) => setVcsProviderInput(e.target.value as "gitlab" | "bitbucket")}
+                          >
+                            <option value="gitlab">GitLab</option>
+                            <option value="bitbucket">Bitbucket</option>
+                          </select>
+                          <input
+                            value={vcsFullName}
+                            onChange={(e) => setVcsFullName(e.target.value)}
+                            placeholder="org/repo"
+                            style={{ flex: 1, minWidth: 160 }}
+                          />
+                          <input
+                            value={vcsBaseUrl}
+                            onChange={(e) => setVcsBaseUrl(e.target.value)}
+                            placeholder="https://gitlab.com (optional)"
+                            style={{ flex: 1, minWidth: 160 }}
+                          />
+                          <input
+                            type="password"
+                            value={vcsToken}
+                            onChange={(e) => setVcsToken(e.target.value)}
+                            placeholder="Access Token"
+                            style={{ flex: 1, minWidth: 140 }}
+                          />
+                          <button className="btn btn-primary" type="submit">Connect VCS</button>
+                        </form>
+                      </div>
+
+                      <div>
+                        <h4>Organization RBAC Members ({members.length})</h4>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const res = await fetch("/api/org/members", {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              credentials: "include",
+                              body: JSON.stringify({ login: memberLogin, role: memberRole }),
+                            });
+                            if (res.ok) {
+                              setMemberLogin("");
+                              await refreshAll();
+                            }
+                          }}
+                          style={{ display: "flex", gap: 8, marginBottom: 10 }}
+                        >
+                          <input
+                            value={memberLogin}
+                            onChange={(e) => setMemberLogin(e.target.value)}
+                            placeholder="github username"
+                          />
+                          <select
+                            value={memberRole}
+                            onChange={(e) => setMemberRole(e.target.value as "admin" | "member" | "viewer")}
+                          >
+                            <option value="admin">admin</option>
+                            <option value="member">member</option>
+                            <option value="viewer">viewer</option>
+                          </select>
+                          <button className="btn" type="submit">Save Role</button>
+                        </form>
+                        <table className="table">
+                          <tbody>
+                            {members.map((m) => (
+                              <tr key={m.user_id}>
+                                <td>@{m.login}</td>
+                                <td><code>{m.role}</code></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
                   )}
                 </>
               )}
