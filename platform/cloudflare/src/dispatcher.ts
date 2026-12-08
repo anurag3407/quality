@@ -20,6 +20,7 @@ export interface CloudflareDispatcherConfig {
   githubToken: string;
   callbackBaseUrl: string;
   jobSigningSecret: string;
+  autoIndexEnabled?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -99,7 +100,10 @@ export class CloudflareJobDispatcher implements JobDispatcher {
     await this.dispatchRunnerWorkflow("review", payload.jobId, payload.tenantId, payload.repoId, payload);
   }
 
-  async enqueueIndex(payload: IndexJobPayload): Promise<void> {
+  async enqueueIndex(payload: IndexJobPayload, opts?: { manual?: boolean }): Promise<void> {
+    if (!opts?.manual && !this.cfg.autoIndexEnabled) {
+      return;
+    }
     await this.dispatchRunnerWorkflow("index", payload.jobId, payload.tenantId, payload.repoId, payload);
   }
 

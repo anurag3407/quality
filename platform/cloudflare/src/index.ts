@@ -169,6 +169,7 @@ export async function handleWorkerFetch(
       githubToken: env.GITHUB_RUNNER_TOKEN || "",
       callbackBaseUrl: env.WEB_BASE_URL || url.origin,
       jobSigningSecret: getSigningSecret(env),
+      autoIndexEnabled: env.AUTO_INDEX_ENABLED === "true",
       fetchImpl,
     });
 

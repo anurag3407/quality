@@ -31,6 +31,7 @@ export type WorkerEnv = Omit<
   | "OCR_LLM_PROTOCOL"
   | "OCR_LLM_URL"
   | "OCR_LLM_MODEL"
+  | "AUTO_INDEX_ENABLED"
   | "HYPERDRIVE"
   | "JOBS_QUEUE"
   | "AI"
@@ -47,6 +48,7 @@ export type WorkerEnv = Omit<
     OCR_LLM_PROTOCOL?: string;
     OCR_LLM_URL?: string;
     OCR_LLM_MODEL?: string;
+    AUTO_INDEX_ENABLED?: string;
     HYPERDRIVE?: Hyperdrive;
     JOBS_QUEUE?: Queue;
     AI?: Ai;

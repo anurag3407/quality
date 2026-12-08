@@ -60,6 +60,7 @@
     "GITHUB_RUNNER_WORKFLOW": "cloudflare-runner.yml",
     "GITHUB_RUNNER_REF": "main",
     "EMBEDDING_PROVIDER": "workers_ai",
+    "AUTO_INDEX_ENABLED": "false",
     "OCR_LLM_PROTOCOL": "openai",
     "OCR_LLM_URL": "https://api.tokenrouter.com/v1",
     "OCR_LLM_MODEL": "deepseek/deepseek-v4.1-flash-1017-free"

@@ -287,7 +287,7 @@ export async function handleDashboardRequest(
       afterSha: "HEAD",
       mode: "full",
       settings: repo.settings,
-    });
+    }, { manual: true });
     await deps.store.recordAuditEvent({
       tenantId: claims.tenantId,
       actorLogin: claims.login,
@@ -504,7 +504,7 @@ export async function handleDashboardRequest(
       afterSha: "HEAD",
       mode: "full",
       settings: repo.settings,
-    });
+    }, { manual: true });
     return Response.json({ ok: true, jobId }, { status: 202 });
   }
 

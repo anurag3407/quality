@@ -11,7 +11,7 @@ import {
 export interface JobDispatcher {
   enqueueReview(payload: ReviewJobPayload, supersededJobIds: string[]): Promise<void>;
   enqueueThreadReply(payload: ThreadReplyJobPayload): Promise<void>;
-  enqueueIndex(payload: IndexJobPayload): Promise<void>;
+  enqueueIndex(payload: IndexJobPayload, opts?: { manual?: boolean }): Promise<void>;
   enqueueFeedbackSync?(payload: FeedbackSyncJobPayload): Promise<void>;
   close(): Promise<void>;
 }
