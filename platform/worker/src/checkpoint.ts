@@ -5,9 +5,15 @@ import path from "path";
 import { isGitAncestor } from "./git-checkout";
 import { PosterGitHubClient } from "./github-auth";
 
-// Load the canonical zero-dependency GitHub Actions poster module directly.
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const poster = require(path.resolve(__dirname, "../../../..", "scripts/github-actions/post-review-comments.js"));
+// Load the canonical zero-dependency GitHub Actions poster module lazily so edge bundles never evaluate __dirname at import time.
+let cachedPoster: any;
+function getPoster() {
+  if (!cachedPoster) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    cachedPoster = require(path.resolve(__dirname, "../../../..", "scripts/github-actions/post-review-comments.js"));
+  }
+  return cachedPoster;
+}
 
 export interface CheckpointResolution {
   mode: string;
@@ -47,6 +53,7 @@ export async function resolvePRCheckpoint(opts: {
   const crypto = await import("crypto");
   const fingerprint = crypto.createHash("sha256").update(opts.fingerprintInput).digest("hex");
 
+  const poster = getPoster();
   const read = await poster.readCheckpointComment({
     github: opts.github,
     owner: opts.owner,
@@ -82,4 +89,6 @@ export async function resolvePRCheckpoint(opts: {
   };
 }
 
-export const postReviewCommentsPoster = poster.runPostReviewComments as (opts: Record<string, unknown>) => Promise<void>;
+export async function postReviewCommentsPoster(opts: Record<string, unknown>): Promise<void> {
+  return getPoster().runPostReviewComments(opts);
+}

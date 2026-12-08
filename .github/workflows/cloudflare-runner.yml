@@ -1,0 +1,84 @@
+name: Cloudflare Free-Tier Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Dispatched job ID
+        required: true
+        type: string
+      kind:
+        description: Job kind (review or index)
+        required: true
+        type: choice
+        options:
+          - review
+          - index
+      api_url:
+        description: Cloudflare Worker base URL
+        required: true
+        type: string
+      job_token:
+        description: Short-lived HMAC job token
+        required: true
+        type: string
+
+jobs:
+  run-job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Mask job token
+        run: echo "::add-mask::${{ inputs.job_token }}"
+
+      - name: Checkout runner repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: platform/package-lock.json
+
+      - name: Setup Go
+        if: inputs.kind == 'review'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build quality binary
+        if: inputs.kind == 'review'
+        run: go build -o /tmp/quality ./cmd/opencodereview
+
+      - name: Install and build platform runner
+        run: |
+          cd platform
+          npm ci
+          if [ "${{ inputs.kind }}" = "review" ]; then
+            npm run build --workspace=shared --workspace=worker
+          else
+            npm run build --workspace=shared --workspace=indexer
+          fi
+
+      - name: Run one-shot PR review
+        if: inputs.kind == 'review'
+        env:
+          QUALITY_API_URL: ${{ inputs.api_url }}
+          QUALITY_JOB_ID: ${{ inputs.job_id }}
+          QUALITY_JOB_TOKEN: ${{ inputs.job_token }}
+          QUALITY_BINARY_PATH: /tmp/quality
+          GITHUB_APP_SLUG: ${{ vars.GITHUB_APP_SLUG || 'quality' }}
+          WORKER_LLM_PROXY: "0"
+        run: node platform/worker/dist/src/oneshot.js
+
+      - name: Run one-shot repository index
+        if: inputs.kind == 'index'
+        env:
+          QUALITY_API_URL: ${{ inputs.api_url }}
+          QUALITY_JOB_ID: ${{ inputs.job_id }}
+          QUALITY_JOB_TOKEN: ${{ inputs.job_token }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          QUALITY_MASTER_KEY: ${{ secrets.QUALITY_MASTER_KEY }}
+          AUTO_SCIP_ENABLED: ${{ vars.AUTO_SCIP_ENABLED || 'false' }}
+        run: node platform/indexer/dist/src/oneshot.js

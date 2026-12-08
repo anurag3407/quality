@@ -1,0 +1,29 @@
+{
+  "name": "@quality/cloudflare",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-bundle",
+    "types": "wrangler types",
+    "db:migrate": "node dist/src/migrate.js",
+    "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@octokit/rest": "^21.1.0",
+    "@quality/api": "0.1.0",
+    "@quality/shared": "0.1.0",
+    "@quality/worker": "0.1.0",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250906.0",
+    "@types/node": "^22.10.2",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.171.1"
+  }
+}

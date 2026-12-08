@@ -8,6 +8,7 @@
     "api",
     "indexer",
     "web",
+    "cloudflare",
     "eval",
     "integration-tests"
   ],

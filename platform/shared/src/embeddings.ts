@@ -120,7 +120,7 @@ export async function generateEmbedding(text: string, dim = EMBEDDING_DIM): Prom
   return vec;
 }
 
-function fitVectorDim(vec: number[], dim: number): number[] {
+export function fitVectorDim(vec: number[], dim: number): number[] {
   if (vec.length === dim) return normalizeVector(vec);
   const out = new Array<number>(dim).fill(0);
   for (let i = 0; i < Math.min(vec.length, dim); i++) {

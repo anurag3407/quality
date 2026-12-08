@@ -33,7 +33,10 @@ bin/opencodereview
 node_modules/
 platform/*/dist/
 platform/web/.next/
+platform/web/out/
 platform/web/next-env.d.ts
+platform/cloudflare/.wrangler/
+platform/cloudflare/dist-bundle/
 
 # Mac OS X
 .DS_Store

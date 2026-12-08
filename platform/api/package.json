@@ -2,6 +2,18 @@
   "name": "@quality/api",
   "version": "0.1.0",
   "main": "dist/src/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./core": {
+      "types": "./dist/src/core.d.ts",
+      "default": "./dist/src/core.js"
+    },
+    "./dist/src/*.js": "./dist/src/*.js",
+    "./dist/src/*": "./dist/src/*.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/index.js",

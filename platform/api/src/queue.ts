@@ -10,14 +10,9 @@ import {
   ReviewJobPayload,
   ThreadReplyJobPayload,
 } from "@quality/shared";
+import { JobDispatcher } from "./dispatcher";
 
-export interface JobDispatcher {
-  enqueueReview(payload: ReviewJobPayload, supersededJobIds: string[]): Promise<void>;
-  enqueueThreadReply(payload: ThreadReplyJobPayload): Promise<void>;
-  enqueueIndex(payload: IndexJobPayload): Promise<void>;
-  enqueueFeedbackSync?(payload: FeedbackSyncJobPayload): Promise<void>;
-  close(): Promise<void>;
-}
+export { JobDispatcher };
 
 export class BullMQDispatcher implements JobDispatcher {
   private readonly reviewQueue: Queue<ReviewJobPayload>;

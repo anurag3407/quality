@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 alibaba/open-code-review Contributors
 
-import { execFile } from "child_process";
-import fs from "fs/promises";
-import os from "os";
 import path from "path";
-import { promisify } from "util";
 import { Octokit } from "@octokit/rest";
 import { BYOKCredentials, decryptSecret, defaultMetrics, ThreadReplyJobPayload } from "@quality/shared";
-import { fetchBlastRadius } from "./context-builder";
+import { fetchBlastRadius } from "./blast-radius";
 import { mintInstallationToken } from "./github-auth";
 import { createBYOKChatClient, SimpleLLMClient } from "./llm-helper";
 import {
@@ -20,8 +16,6 @@ import {
 import { Pool } from "pg";
 import { createVCSAdapter } from "./vcs/factory";
 import { VCSCommitFile } from "./vcs/types";
-
-const execFileAsync = promisify(execFile);
 
 const ALLOWED_MEMORY_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
@@ -47,6 +41,11 @@ export interface ThreadWorkerDeps {
   createLLMClient?: (creds: BYOKCredentials) => SimpleLLMClient;
   fetchImpl?: typeof fetch;
   runVerifyCommand?: (cmd: string, workDir: string) => Promise<{ ok: boolean; output: string }>;
+  verifyPatchFiles?: (
+    verifyCmd: string | undefined,
+    files: VCSCommitFile[],
+    runVerify?: (cmd: string, workDir: string) => Promise<{ ok: boolean; output: string }>
+  ) => Promise<{ ok: boolean; output: string }>;
 }
 
 function resolveThreadLLM(payload: ThreadReplyJobPayload, masterKey: string, fallback?: BYOKCredentials): BYOKCredentials | null {
@@ -102,7 +101,7 @@ function formatSnippet(fullText: string, line: number | undefined): string {
 }
 
 function isSafeRepoRelativePath(p: string): boolean {
-  if (!p || path.isAbsolute(p)) return false;
+  if (!p || path.posix.isAbsolute(p)) return false;
   const norm = path.posix.normalize(p);
   return !norm.startsWith("..") && !norm.startsWith(".git/");
 }
@@ -119,47 +118,22 @@ function suggestTestFilePath(sourcePath: string): string {
   return `${base}.test${ext || ".ts"}`;
 }
 
-async function defaultVerifyCommand(cmd: string, workDir: string): Promise<{ ok: boolean; output: string }> {
-  // Split basic command arguments safely without spawning an unconstrained shell when possible,
-  // or run under /bin/sh with scrubbed env (`env -i`) and strict timeout.
-  try {
-    const { stdout, stderr } = await execFileAsync("/bin/sh", ["-lc", cmd], {
-      cwd: workDir,
-      env: {
-        PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
-        HOME: workDir,
-        LC_ALL: "C",
-      },
-      timeout: 60_000,
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    return { ok: true, output: `${stdout}\n${stderr}`.trim().slice(0, 1200) };
-  } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
-    return { ok: false, output: `${e.stdout || ""}\n${e.stderr || e.message || ""}`.trim().slice(0, 1200) };
-  }
-}
-
-async function verifyPatchedFilesIfConfigured(
+async function runVerificationGate(
   verifyCmd: string | undefined,
   files: VCSCommitFile[],
-  runVerify: (cmd: string, workDir: string) => Promise<{ ok: boolean; output: string }>
+  deps: ThreadWorkerDeps
 ): Promise<{ ok: boolean; output: string }> {
   if (!verifyCmd || !verifyCmd.trim()) return { ok: true, output: "" };
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "quality-verify-"));
-  try {
-    for (const f of files) {
-      if (!isSafeRepoRelativePath(f.path)) continue;
-      const dst = path.join(tmpDir, f.path);
-      await fs.mkdir(path.dirname(dst), { recursive: true });
-      if (!f.delete) {
-        await fs.writeFile(dst, f.content, "utf8");
-      }
-    }
-    return await runVerify(verifyCmd.trim(), tmpDir);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  if (deps.verifyPatchFiles) {
+    return deps.verifyPatchFiles(verifyCmd, files, deps.runVerifyCommand);
   }
+  if (deps.runVerifyCommand) {
+    return deps.runVerifyCommand(verifyCmd.trim(), "");
+  }
+  return {
+    ok: false,
+    output: "verify_command requires a shell worker; disable verify_command when running thread replies on edge workers.",
+  };
 }
 
 export async function processThreadReplyJob(
@@ -324,11 +298,7 @@ export async function processThreadReplyJob(
         if (filesToCommit.length === 0) {
           replyBody = "Could not produce a safe file patch for `@quality commit fix`.";
         } else {
-          const verify = await verifyPatchedFilesIfConfigured(
-            payload.settings.verify_command,
-            filesToCommit,
-            deps.runVerifyCommand || defaultVerifyCommand
-          );
+          const verify = await runVerificationGate(payload.settings.verify_command, filesToCommit, deps);
           if (!verify.ok) {
             replyBody = `Aborted \`@quality commit fix\` because verification failed:\n\`\`\`\n${verify.output}\n\`\`\``;
           } else if (nonGhAdapter) {

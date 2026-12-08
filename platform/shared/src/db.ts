@@ -210,6 +210,13 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ledger_tenant ON usage_ledger (tenant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS dispatched_jobs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 `;
 
 export function createPool(connectionString = process.env.DATABASE_URL): Pool {

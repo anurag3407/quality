@@ -11,6 +11,7 @@ import {
   defaultMetrics,
   ReviewJobPayload,
   RepositorySettings,
+  TeamMemoryContext,
 } from "@quality/shared";
 import { completeCheckRun, evaluateMergeGate, ReviewCommentSummary, startCheckRun } from "./check-run";
 import { buildAndWriteContextFile } from "./context-builder";
@@ -34,6 +35,9 @@ export interface WorkerRuntimeDeps {
   indexerToken?: string;
   workRoot?: string;
   defaultLLM?: BYOKCredentials;
+  preMintedToken?: string;
+  memoriesOverride?: TeamMemoryContext[];
+  llmOverride?: BYOKCredentials;
   // Injectable overrides for deterministic integration testing:
   mintToken?: (installationId: number) => Promise<string>;
   createGitHubClient?: (token: string) => PosterGitHubClient;
@@ -106,7 +110,9 @@ export async function processReviewJob(
     let prRef: string | undefined;
 
     if (isGitHub) {
-      token = deps.mintToken
+      token = deps.preMintedToken
+        ? deps.preMintedToken
+        : deps.mintToken
         ? await deps.mintToken(payload.installationId)
         : await mintInstallationToken(
             { appId: deps.appId, privateKey: deps.privateKey, appSlug: deps.appSlug },
@@ -153,7 +159,7 @@ export async function processReviewJob(
       prNumber: payload.prNumber,
     });
 
-    const llm = resolveLLMCredentials(payload, deps.masterKey, deps.defaultLLM);
+    const llm = deps.llmOverride || resolveLLMCredentials(payload, deps.masterKey, deps.defaultLLM);
     const checkpointEnabled = payload.settings.checkpoint_range !== false;
     const fingerprintInput = JSON.stringify({
       effort: payload.settings.effort || "medium",
@@ -283,6 +289,7 @@ export async function processReviewJob(
       indexerToken: deps.indexerToken,
       pool: deps.pool,
       sastFindings,
+      memoriesOverride: deps.memoriesOverride,
     });
 
     const ruleFilePath = await maybeWriteRuleFile(workspace.jobDir, payload.settings);

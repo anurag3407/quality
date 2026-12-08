@@ -18,6 +18,7 @@ import { processFeedbackSyncJob } from "./feedback-worker";
 import { processReviewJob } from "./review-worker";
 import { probeAvailableLinters } from "./sast";
 import { processThreadReplyJob } from "./thread-worker";
+import { verifyPatchedFilesIfConfigured } from "./verify-command";
 
 async function main(): Promise<void> {
   const redisUrl = process.env.REDIS_URL || "redis://localhost:6379";
@@ -83,6 +84,7 @@ async function main(): Promise<void> {
         indexerUrl,
         indexerToken,
         defaultLLM,
+        verifyPatchFiles: verifyPatchedFilesIfConfigured,
       });
     },
     {

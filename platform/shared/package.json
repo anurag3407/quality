@@ -3,6 +3,18 @@
   "version": "0.1.0",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./edge": {
+      "types": "./dist/src/edge.d.ts",
+      "default": "./dist/src/edge.js"
+    },
+    "./dist/src/*.js": "./dist/src/*.js",
+    "./dist/src/*": "./dist/src/*.js"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js"
