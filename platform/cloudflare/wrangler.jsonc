@@ -5,6 +5,12 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-08",
   "compatibility_flags": ["nodejs_compat"],
+  "routes": [
+    {
+      "pattern": "quality.sayalabs.in",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {
@@ -49,7 +55,7 @@
   "vars": {
     "GITHUB_APP_SLUG": "quality",
     "GITHUB_APP_INSTALL_URL": "https://github.com/apps/quality/installations/new",
-    "WEB_BASE_URL": "https://open-code-review-platform.anuragmishra3407.workers.dev",
+    "WEB_BASE_URL": "https://quality.sayalabs.in",
     "GITHUB_RUNNER_REPO": "owner/open-code-review-runner",
     "GITHUB_RUNNER_WORKFLOW": "cloudflare-runner.yml",
     "GITHUB_RUNNER_REF": "main",
