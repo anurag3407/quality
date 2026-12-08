@@ -53,15 +53,15 @@
     "binding": "AI"
   },
   "vars": {
-    "GITHUB_APP_SLUG": "quality",
-    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/quality/installations/new",
+    "GITHUB_APP_SLUG": "quality-sayalabs",
+    "GITHUB_APP_INSTALL_URL": "https://github.com/apps/quality-sayalabs/installations/new",
     "WEB_BASE_URL": "https://quality.sayalabs.in",
-    "GITHUB_RUNNER_REPO": "owner/open-code-review-runner",
+    "GITHUB_RUNNER_REPO": "anuragmishrainsights/quality-review",
     "GITHUB_RUNNER_WORKFLOW": "cloudflare-runner.yml",
     "GITHUB_RUNNER_REF": "main",
     "EMBEDDING_PROVIDER": "workers_ai",
     "OCR_LLM_PROTOCOL": "openai",
-    "OCR_LLM_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
-    "OCR_LLM_MODEL": "gemini-2.5-flash"
+    "OCR_LLM_URL": "https://api.tokenrouter.com/v1",
+    "OCR_LLM_MODEL": "deepseek/deepseek-v4.1-flash-1017-free"
   }
 }
